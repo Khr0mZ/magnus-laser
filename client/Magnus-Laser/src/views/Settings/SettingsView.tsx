@@ -1,3 +1,4 @@
+import { exportPreferences } from '@/utils/preferenceBackup'
 import SessionHUD from '@/components/session/SessionHUD.tsx'
 import SessionLobby from '@/components/session/SessionLobby.tsx'
 import { useSession } from '@/state/sessionStore.ts'
@@ -56,18 +57,10 @@ import {
     loadPreferences,
     notifyDataImported,
     notifyPreferencesChanged,
-    saveBounties,
-    saveBuildings,
-    saveCharacters,
-    saveCombatSimData,
-    saveFixerJobs,
-    saveGangs,
+    restoreBackup,
     saveGeminiApiKey,
     saveHuggingFaceApiKey,
-    saveItems,
-    saveMapMarkers,
     saveOpenAIApiKey,
-    savePreferences,
 } from '../../utils/storage'
 
 interface JoinArgs {
@@ -105,7 +98,6 @@ const SettingsView = () => {
         connected,
         selfId,
         kicked,
-        initFromDexie,
         setName,
         setRole,
         createSession,
@@ -125,10 +117,6 @@ const SettingsView = () => {
     const [endSessionDialogOpen, setEndSessionDialogOpen] = useState(false)
     const [playerToKick, setPlayerToKick] = useState<{ id: string; name: string } | null>(null)
     const [forceLobbyView, setForceLobbyView] = useState(false)
-
-    useEffect(() => {
-        void initFromDexie()
-    }, [initFromDexie])
 
     useEffect(() => {
         if (session?.code && !lastJoin) {
@@ -393,7 +381,7 @@ const SettingsView = () => {
                     loadCharacters(),
                     loadItems(),
                     loadBounties(),
-                    loadPreferences().then((prefs) => [prefs]), // Convert to array format
+                    loadPreferences(),
                     loadMapMarkers(),
                 ])
 
@@ -403,7 +391,7 @@ const SettingsView = () => {
             if (characters.length > 0) data.characters = characters
             if (items.length > 0) data.items = items
             if (bounties.length > 0) data.bounties = bounties
-            if (preferences.length > 0) data.preferences = preferences[0] // Only one preferences object
+            data.preferences = exportPreferences(preferences)
             if (mapMarkers.length > 0) data.mapMarkers = mapMarkers
 
             // Export combat simulator data
@@ -518,100 +506,7 @@ const SettingsView = () => {
                     try {
                         const data = JSON.parse(event.target?.result as string)
 
-                        // Import all application data and count collections and registries
-                        let importedCollections = 0
-                        let importedRegistries = 0
-
-                        // Process each key in the imported data
-                        for (const key of Object.keys(data)) {
-                            const value = data[key]
-
-                            // Use the appropriate save function for each type of data
-                            switch (key) {
-                                case 'gangs':
-                                    await saveGangs(value)
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'buildings':
-                                    await saveBuildings(value)
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'characters':
-                                    await saveCharacters(value)
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'items':
-                                    await saveItems(value)
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'preferences':
-                                    await savePreferences(value)
-                                    importedCollections += 1
-                                    break
-                                case 'combatSimMaps':
-                                    await saveCombatSimData({ maps: value })
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'fixerJobs':
-                                    await saveFixerJobs(value)
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'bounties':
-                                    await saveBounties(value)
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'combatSimBoardMaps':
-                                    await saveCombatSimData({ boardMaps: value })
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'combatSimTokens':
-                                    await saveCombatSimData({ tokens: value })
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'combatSimWalls':
-                                    await saveCombatSimData({ walls: value })
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'combatSimBlasts':
-                                    await saveCombatSimData({ blasts: value })
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'mapMarkers':
-                                    await saveMapMarkers(value)
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'combatSimImages':
-                                    await saveCombatSimData({ images: value })
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'combatSimInitiative':
-                                    await saveCombatSimData({ initiative: value })
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                case 'combatSimRollHistory':
-                                    await saveCombatSimData({ rollHistory: value })
-                                    importedCollections += 1
-                                    if (Array.isArray(value)) importedRegistries += value.length
-                                    break
-                                default:
-                                    // Skip unknown keys
-                                    break
-                            }
-                        }
+                        const { importedCollections, importedRegistries } = await restoreBackup(data)
 
                         // Notify that data has been imported for immediate UI updates
                         notifyDataImported()

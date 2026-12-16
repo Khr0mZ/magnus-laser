@@ -2,6 +2,14 @@ import { useRef } from 'react'
 import * as THREE from 'three'
 import type { Blast } from '../../utils/types'
 
+function menuLabel(icon = '', label = '') {
+    return [icon, label].map((text) => {
+        const span = document.createElement('span')
+        span.textContent = text
+        return span
+    })
+}
+
 interface UseThreeContextMenusProps {
     containerRef: React.RefObject<HTMLDivElement>
     cameraRef: React.RefObject<THREE.PerspectiveCamera | null>
@@ -129,7 +137,7 @@ export const useThreeContextMenus = (props: UseThreeContextMenusProps) => {
                     font-family: "Orbitron", "Rajdhani", "Blender Pro", "Lexend", sans-serif;
                     font-size: 14px;
                 `
-                menuItem.innerHTML = `<span>${item.icon}</span><span>${item.label}</span>`
+                menuItem.append(...menuLabel(item.icon, item.label))
                 menuItem.onmouseenter = () => {
                     menuItem.style.background = 'rgba(255, 255, 255, 0.1)'
                 }
@@ -219,7 +227,7 @@ export const useThreeContextMenus = (props: UseThreeContextMenusProps) => {
                     font-family: "Orbitron", "Rajdhani", "Blender Pro", "Lexend", sans-serif;
                     font-size: 14px;
                 `
-                menuItem.innerHTML = `<span>${item.icon}</span><span>${item.label}</span>`
+                menuItem.append(...menuLabel(item.icon, item.label))
                 menuItem.onmouseenter = () => {
                     menuItem.style.background = 'rgba(255, 255, 255, 0.1)'
                 }
@@ -333,7 +341,7 @@ export const useThreeContextMenus = (props: UseThreeContextMenusProps) => {
                 font-size: 14px;
                 opacity: ${item.disabled ? 0.5 : 1};
             `
-            menuItem.innerHTML = `<span>${item.icon}</span><span>${item.label}</span>`
+            menuItem.append(...menuLabel(item.icon, item.label))
             if (!item.disabled) {
                 menuItem.onmouseenter = () => {
                     menuItem.style.background = 'rgba(255, 255, 255, 0.1)'

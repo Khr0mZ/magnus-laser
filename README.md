@@ -3,7 +3,7 @@
 A cyberpunk-themed desktop application for managing tabletop RPG campaigns. Magnus Laser provides a comprehensive toolkit for Game Masters and players: world-building databases, AI-powered content generation, a full tactical combat simulator with dual 2D/3D renderers, real-time multiplayer sessions, a 7-step character creator, 18 GM tools, and much more.
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
-![Version](https://img.shields.io/badge/version-1.1.0-green)
+![Version](https://img.shields.io/badge/version-1.2.0-green)
 
 ## Features
 
@@ -222,7 +222,7 @@ Magnus Laser ships with a free click-to-host relay for your tabletop sessions. E
 
 ### Setup
 
-1. **Install `cloudflared`:** Download the standalone binary from [Cloudflare](https://developers.cloudflare.com/cloudflare-one/connections/connect-apps/install-and-setup/installation) and place it somewhere on your PATH.
+1. **Prepare the host.** The desktop app includes a verified copy of cloudflared. For the browser client, run the [companion server](server/README.md) on the same machine.
 2. **Launch the Session view:** Inside the desktop app open **Settings** in the navigation bar. Pick a display name, choose the **Game Master** role, and click **Create Session**. The app spins up a local WebSocket relay and exposes it through a Cloudflare Quick Tunnel.
 3. **Share the invite:** Copy the public URL + session code and send them to your players. They only need those values to join — no accounts or extra software.
 4. **Join as a player:** Players select the **Player** role, paste the host's URL/code, and connect.
@@ -232,13 +232,13 @@ Magnus Laser ships with a free click-to-host relay for your tabletop sessions. E
 
 - **Primary: WebRTC data channels** — Direct peer-to-peer connection for lowest latency. Uses STUN/TURN servers for NAT traversal.
 - **Fallback: WebSocket relay** — If WebRTC fails to connect within 9 seconds, the system automatically falls back to relaying through the Cloudflare tunnel.
-- **Auto-reconnect** — Players automatically rejoin their last session on app restart. Exponential backoff with tab-visibility awareness and PING/PONG heartbeat.
+- **Auto-reconnect** — Players automatically rejoin their last session on app restart. The signaling client retries lost player connections with exponential backoff and a PING/PONG heartbeat.
 
 ### State Synchronization
 
 - **Snapshot-based sync** — DM watches all combat tables for changes and broadcasts full snapshots (250ms debounce)
 - **Chunked asset streaming** — Large map images and assets are split into 64KB chunks with SHA256 hash verification
-- **Ownership validation** — Players can only modify tokens they own; DM validates all mutations before applying
+- **Ownership validation** — The host checks assigned token owners against the connected display name. Only invite trusted players, as display names are not authenticated accounts.
 - **Pending movement** — Players declare movements, DM approves or rejects
 - **Session tables** — Players write to separate session-prefixed tables (`sessionTokens`, `sessionMaps`, etc.) to isolate their view from local prep data
 
@@ -402,6 +402,7 @@ All your preferences and configuration in one place.
   - As **Player**: enter the host's URL and session code, then click Join
   - The GM can see connected players, kick someone if needed, and end the session at any time
 - **API keys** — Enter API keys for **Google Gemini**, **Hugging Face**, or **OpenAI** to enable AI-powered content generation (character portraits, gang profiles, building descriptions, etc.). Without API keys, the app falls back to local procedural generation
+  - Keys stay in local IndexedDB and are excluded from JSON exports. Imports preserve the current keys. Old exports may contain keys. Rotate any credentials shared in earlier backups or distributed builds. The Vite key fallback is for development only.
 - **Data management** — **Export** all your data as a JSON file for backup. **Import** data from a previously exported file. **Nuke Database** wipes everything and gives you a fresh start (use with caution!)
 
 ---
@@ -449,25 +450,23 @@ AI-powered generators that create content and save it directly to your database.
 ## Technologies Used
 
 - **Frontend:**
-  - React 19.2.0 & React Router v7.9.3
+  - React 19 & React Router v7
   - TypeScript 5.9.3
   - Material-UI (MUI) v7.3.4
-  - i18next 25.5.3 & react-i18next 16.0.0
+  - i18next 26 & react-i18next 17
   - Zustand 4.5.4 for state management
-  - TipTap v3.6.5 for rich text editing
-  - PixiJS 8.13.2 & @pixi/react 8.0.3 for 2D combat rendering
+  - TipTap v3 for rich text editing
+  - PixiJS 8.13.2 for 2D combat rendering
   - Three.js 0.181.2 for 3D combat rendering
   - pixi-viewport 6.0.3 for interactive canvas controls
   - Leaflet 1.9.4 & React Leaflet 5.0.0 for interactive maps
   - Leaflet Draw 1.0.4 for map drawing tools
   - Dexie 4.2.0 for IndexedDB database management
-  - @hello-pangea/dnd 18.0.1 for drag and drop
   - Notistack 3.0.2 for notifications
   - @uiw/react-color 2.9.0 for color picking
-  - DOMPurify 3.2.7 for sanitization
+  - DOMPurify 3.5 for sanitization
   - date-fns 4.1.0 for date handling
   - smooth-scrollbar 8.8.4 for custom scrolling
-  - diff 8.0.2 for state patching
 
 - **AI Providers:**
   - Google Generative AI SDK 0.24.1 (Gemini)
@@ -475,29 +474,29 @@ AI-powered generators that create content and save it directly to your database.
   - Hugging Face API (Mistral-7B, Stable Diffusion XL)
 
 - **Desktop:**
-  - Tauri 2.8.4 for cross-platform desktop applications
-  - Rust backend with Tauri plugins (fs, shell)
+  - Tauri 2 for cross-platform desktop applications
+  - Rust commands backed by the shared session server
 
 - **Server (Companion):**
-  - Rust with Axum 0.7 web framework
+  - Rust with Axum 0.8 web framework
   - tokio async runtime
   - tokio-tungstenite for WebSocket
   - Cloudflare tunnel integration (cloudflared subprocess)
 
 - **Build Tools:**
-  - Vite 7.1.9
+  - Vite 7
   - TypeScript 5.9.3
   - ESLint 9.37.0
-  - GraphQL Codegen 6.0.0
-  - Vitest 2.1.4 for testing
+  - GraphQL Code Generator TypeScript plugin
+  - Vitest 4 for testing
 
 ## Getting Started
 
 ### Prerequisites
 
-- Node.js (v18 or later recommended)
-- npm or yarn
-- Rust (for Tauri v2 development)
+- Node.js 24 LTS (or 22.15+)
+- npm
+- Rustup for desktop development. The client selects Rust 1.100.1 in `rust-toolchain.toml`. The standalone server supports Rust 1.91+.
 - System dependencies for Tauri (see [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/))
 
 ### Installation
@@ -505,14 +504,14 @@ AI-powered generators that create content and save it directly to your database.
 1. Clone the repository
 
    ```bash
-   git clone https://github.com/Khr0mZ/magnus-laser.git
-   cd magnus-laser/client/Magnus-Laser
+   git clone https://github.com/Khr0mZ/cyber-manager.git
+   cd cyber-manager/client/Magnus-Laser
    ```
 
 2. Install dependencies
 
    ```bash
-   npm install
+   npm ci --no-audit
    ```
 
 3. Start the development server
@@ -547,7 +546,7 @@ From within the `client/Magnus-Laser` directory:
 | `npm run ts`                  | Run TypeScript compiler in watch mode            |
 | `npm run lint`                | Run ESLint checks                                |
 | `npm run ts:lint`             | Run TypeScript and ESLint together               |
-| `npm run generate`            | Generate GraphQL types and hooks                 |
+| `npm run generate`            | Generate GraphQL types                           |
 | `npm run test`                | Run Vitest in watch mode                         |
 | `npm run test:run`            | Run Vitest once                                  |
 | `npm run tauri dev`           | Launch the Tauri desktop app in development mode |
@@ -603,10 +602,7 @@ magnus-laser/
 │   ├── src-tauri/                   # Tauri Rust backend
 │   │   ├── src/
 │   │   │   ├── main.rs              # Tauri app entry
-│   │   │   ├── api.rs               # API handlers
-│   │   │   ├── server.rs            # WebSocket server
-│   │   │   ├── host.rs              # Host/tunnel management
-│   │   │   └── tunnel.rs            # Cloudflare tunnel integration
+│   │   │   └── lib.rs               # Desktop commands for the shared host
 │   │   ├── Cargo.toml
 │   │   └── tauri.conf.json
 │   └── public/                      # Static assets
@@ -736,16 +732,20 @@ The `server/` directory contains a standalone Rust server for headless session h
 | `POST` | `/api/host/stop`   | End the current session                          |
 | `GET`  | `/api/host/status` | Get session status (running, code, URLs, uptime) |
 | `POST` | `/api/host/kick`   | Kick a player from the session                   |
-| `WS`   | `/signal`          | WebSocket signaling endpoint (11 message types)  |
+| `WS`   | `/signal`          | Signaling only, on the returned `localWsUrl`      |
 
 ### Running the Server
 
 ```bash
 cd server
-cargo run -- --host 127.0.0.1 --port 3030
+cargo run --locked -- --host 127.0.0.1 --port 8080
 ```
 
-The server manages in-memory room state with automatic 2-hour TTL cleanup. No database required.
+The local API and the public signaling listener use separate ports. Upgrade the browser client to 1.2.0 and the companion server to 0.2.0 together. See [server setup](server/README.md) for the registration protocol.
+
+## Security
+
+The [security review](docs/security-review.md) covers dependency checks, session access and handling backups that may contain credentials. GitHub Actions scans the npm and Cargo lockfiles when they change.
 
 ## Contributing
 

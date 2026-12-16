@@ -27,7 +27,7 @@ export interface GameSnapshot {
 
 export type WireMsg =
     | { t: 'HELLO'; name: string; role: Role }
-    | { t: 'CREATE_SESSION' }
+    | { t: 'CREATE_SESSION'; hostToken: string }
     | { t: 'SESSION_CREATED'; code: string; hostId: string }
     | { t: 'JOIN_SESSION'; code: string; name: string }
     | { t: 'JOIN_OK'; peers: PeerInfo[]; youAre: PeerInfo }
@@ -44,6 +44,7 @@ export type WireMsg =
     | { t: 'RTC_ICE'; from: string; to: string; candidate: RTCIceCandidateInit }
 
 export interface HostInfo {
+    hostToken: string
     code: string
     hostId: string
     localWsUrl: string

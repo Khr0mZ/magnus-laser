@@ -1,0 +1,47 @@
+name: Check dependency advisories
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '**/package-lock.json'
+      - '**/Cargo.lock'
+      - '.github/workflows/dependency-review.yml'
+  push:
+    branches: [main, develop]
+    paths:
+      - '**/package-lock.json'
+      - '**/Cargo.lock'
+      - '.github/workflows/dependency-review.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify OSV-Scanner and scan the three lockfiles locally
+        shell: bash
+        run: |
+          scanner="$RUNNER_TEMP/osv-scanner"
+          curl -fsSL --retry 3 https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$scanner"
+          echo "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  $scanner" | sha256sum --check
+          chmod +x "$scanner"
+
+          export OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY="$RUNNER_TEMP"
+          for ecosystem in npm crates.io; do
+            dir="$RUNNER_TEMP/osv-scalibr/$ecosystem"
+            mkdir -p "$dir"
+            curl -fsSL --retry 3 "https://osv-vulnerabilities.storage.googleapis.com/$ecosystem/all.zip" -o "$dir/all.zip"
+          done
+
+          "$scanner" scan source --offline \
+            --lockfile client/Magnus-Laser/package-lock.json \
+            --lockfile server/Cargo.lock \
+            --lockfile client/Magnus-Laser/src-tauri/Cargo.lock

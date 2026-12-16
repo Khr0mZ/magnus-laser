@@ -8,6 +8,8 @@ on:
       - develop
     paths:
       - 'client/Magnus-Laser/**'
+      - 'server/**'
+      - 'graphql/**'
       - '.github/workflows/build-linux.yml'
   pull_request:
     branches:
@@ -15,15 +17,22 @@ on:
       - develop
     paths:
       - 'client/Magnus-Laser/**'
+      - 'server/**'
+      - 'graphql/**'
       - '.github/workflows/build-linux.yml'
+
+permissions:
+  contents: read
 
 jobs:
   build-linux:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -39,37 +48,39 @@ jobs:
             librsvg2-dev
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: client/Magnus-Laser/package-lock.json
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
-
-      - name: Install frontend dependencies
+      - name: Select desktop Rust toolchain
         working-directory: ./client/Magnus-Laser
-        run: npm install
+        run: rustup show active-toolchain
 
-      - name: Build frontend
+      - name: Check client
         working-directory: ./client/Magnus-Laser
-        run: npm run build
+        run: |
+          npm ci --no-audit --ignore-scripts
+          npm run generate -- --check
+          npm run ts:lint
+          npm run test:run
+
+      - name: Test shared session server
+        run: cargo test --locked --manifest-path server/Cargo.toml
+
+      - name: Check desktop dependency lock
+        working-directory: ./client/Magnus-Laser
+        run: cargo metadata --locked --manifest-path src-tauri/Cargo.toml --format-version 1 > /dev/null
 
       - name: Build Tauri app for Linux
         working-directory: ./client/Magnus-Laser
         run: npm run tauri:build:linux
         env:
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
-          CARGO_NET_GIT_FETCH_WITH_CLI: true
-          # Increase memory limit for Rust compilation
           CARGO_BUILD_JOBS: 2
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: magnus-laser-linux
           path: |

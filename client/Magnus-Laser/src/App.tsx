@@ -31,7 +31,7 @@ const SoloPlayView = lazy(() => import('./views/SoloPlay/SoloPlayView'))
 
 const AppContent = () => {
     const { readerMode, loaderEnabled, isLoadingPreferences } = useUserPreferences()
-    const { initAutoReconnect, role, session, clearSession } = useSession()
+    const initAutoReconnect = useSession((state) => state.initAutoReconnect)
 
     // Additional state for loader
     const [isInitialized, setIsInitialized] = useState(false)
@@ -46,26 +46,15 @@ const AppContent = () => {
     })
     const { isLoading } = useData()
 
-    // Update loading status based on data context
-    useEffect(() => {
-        // Initialize Combat Sim sync wiring once
-        initCombatSimSync()
+    useEffect(initCombatSimSync, [])
 
-        if (!isLoading) {
-            setLoadingStatus((prev) => ({
-                ...prev,
-                buildingsData: true,
-                gangsData: true,
-                fixerJobsData: true,
-            }))
-        } else {
-            setLoadingStatus((prev) => ({
-                ...prev,
-                buildingsData: false,
-                gangsData: false,
-                fixerJobsData: false,
-            }))
-        }
+    useEffect(() => {
+        setLoadingStatus((prev) => ({
+            ...prev,
+            buildingsData: !isLoading,
+            gangsData: !isLoading,
+            fixerJobsData: !isLoading,
+        }))
     }, [isLoading])
 
     // Set system init and preferences loaded in loading status
@@ -73,18 +62,6 @@ const AppContent = () => {
         const initializeApp = async () => {
             // Auto-reconnect players to sessions on app startup
             await initAutoReconnect()
-
-            // Clear DM session data on app refresh/reload (since Tauri process restarts)
-            // In Tauri, app refresh/reload means the session hosting process is gone
-            // So DM session data must be cleared to reflect the lost backend state
-            // Only clear if the session is old (created more than 30 seconds ago)
-            if (role === 'dm' && session && session.createdAt < Date.now() - 30000) {
-                try {
-                    await clearSession()
-                } catch (err) {
-                    console.warn('Failed to clear stale DM session:', err)
-                }
-            }
 
             setLoadingStatus((prev) => ({
                 ...prev,
@@ -95,7 +72,7 @@ const AppContent = () => {
         }
 
         initializeApp()
-    }, [initAutoReconnect, role, session, clearSession])
+    }, [initAutoReconnect])
 
     const handleLoaderComplete = () => {
         setIsInitialized(true)

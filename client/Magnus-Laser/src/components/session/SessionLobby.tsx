@@ -57,8 +57,9 @@ const SessionLobby = ({
         setCode(defaults?.code ?? '')
     }, [defaults?.code])
 
-    // Check if companion server is available - poll every 3 seconds
+    const desktop = typeof window !== 'undefined' && typeof window.__TAURI__?.core?.invoke === 'function'
     useEffect(() => {
+        if (desktop) return
         const checkServer = async () => {
             try {
                 const response = await fetch('http://localhost:8080/health', {
@@ -66,7 +67,7 @@ const SessionLobby = ({
                     headers: { 'Content-Type': 'application/json' },
                     signal: globalThis.AbortSignal.timeout(2000), // 2 second timeout
                 })
-                const isAvailable = response.ok
+                const isAvailable = response.ok && (await response.json()).service === 'magnus-laser'
                 setServerAvailable(isAvailable)
             } catch {
                 setServerAvailable(false)
@@ -81,13 +82,9 @@ const SessionLobby = ({
 
         // Cleanup on unmount
         return () => clearInterval(interval)
-    }, [])
+    }, [desktop])
 
-    const canHost =
-        (typeof window !== 'undefined' &&
-            typeof (window as typeof window & { __TAURI__?: { core?: { invoke?: (...args: unknown[]) => unknown } } })
-                .__TAURI__?.core?.invoke === 'function') ||
-        serverAvailable
+    const canHost = desktop || serverAvailable
     const disabledCreate = busy || !displayName || role !== 'dm' || !canHost
     const disabledJoin = busy || !displayName || role !== 'player' || !code
 

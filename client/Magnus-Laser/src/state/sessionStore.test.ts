@@ -67,6 +67,7 @@ class MockWebRTCManager {
         polite?: boolean
     }
 
+    closePeer = vi.fn()
     createOffer = vi.fn(async () => {})
     handleOffer = vi.fn(async () => {})
     handleAnswer = vi.fn(async () => {})
@@ -102,6 +103,7 @@ vi.mock('@/net/relay', () => ({
 function hostResponse() {
     return {
         code: 'ABCDEF',
+        hostToken: 'one-use',
         hostId: 'host-1',
         localWsUrl: 'ws://localhost:9000',
         publicUrl: 'https://example.trycloudflare.com',
@@ -146,7 +148,9 @@ describe('sessionStore', () => {
 
         expect(invokeMock).toHaveBeenCalledWith('start_host', { provider: null })
         expect(signalingInstances).toHaveLength(1)
+        expect(signalingInstances[0].send).toHaveBeenCalledWith({ t: 'CREATE_SESSION', hostToken: 'one-use' })
         const session = useSession.getState().session
+        expect(session).not.toHaveProperty('hostToken')
         expect(session?.code).toBe('ABCDEF')
         expect(session?.publicUrl).toContain('trycloudflare')
 
@@ -278,6 +282,25 @@ describe('sessionStore', () => {
         signalingInstances[0].emitClose()
 
         expect(useSession.getState().transport).toBe('ws')
+        vi.advanceTimersByTime(10_000)
         expect(useSession.getState().connected).toBe(false)
+    })
+
+    it('ignores signaling and state messages from player data channels and closes removed peers', async () => {
+        const store = useSession.getState()
+        await store.setRole('dm')
+        await store.createSession()
+        const ws = signalingInstances[0]
+        const player = { id: 'peer', role: 'player' as const, name: 'Guest', connected: false }
+        ws.emit({ t: 'PRESENCE', peers: [player] })
+        const rtc = webrtcInstances[0]
+        await rtc.opts.onPeerEvent({
+            type: 'message', peerId: player.id, payload: { t: 'STATE_SNAPSHOT', snapshot: { version: 123 } },
+        })
+        expect(useSession.getState().snapshot.version).not.toBe(123)
+        await rtc.opts.onPeerEvent({ type: 'message', peerId: player.id, payload: { t: 'PRESENCE', peers: [] } })
+        expect(useSession.getState().peers).toHaveLength(1)
+        ws.emit({ t: 'PRESENCE', peers: [] })
+        expect(rtc.closePeer).toHaveBeenCalledWith(player.id)
     })
 })

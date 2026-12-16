@@ -4,9 +4,11 @@ This guide explains how to build Magnus Laser for different platforms.
 
 ## Prerequisites
 
-- Node.js 20+
-- Rust (latest stable)
+- Node.js 24 LTS (or 22.15+)
+- Rustup. Tauri requires Rust 1.92 or newer. The client pins Rust 1.100.1 in `rust-toolchain.toml`.
 - System dependencies (see platform-specific sections)
+
+For a native build, run the commands below from `client/Magnus-Laser` so Rustup selects the desktop toolchain. Check it with `rustup show active-toolchain`. Install the client dependencies with `npm ci --no-audit` before the first build.
 
 ## Quick Build
 
@@ -61,21 +63,19 @@ If you have WSL2 installed:
 
 ### Option 3: Docker
 
-You can use Docker to build Linux binaries:
+Run this command from the repository root in a Bash shell. Docker uses its own volumes for Linux dependencies and writes the bundles into the checkout.
 
 ```bash
-docker run --rm -v ${PWD}:/workspace -w /workspace/client/Magnus-Laser \
-  -e TAURI_PRIVATE_KEY -e TAURI_KEY_PASSWORD \
-  ubuntu:22.04 bash -c "
+docker run --rm -v "$PWD:/workspace" -w /workspace/client/Magnus-Laser \
+  -v /workspace/client/Magnus-Laser/node_modules \
+  node:24-bookworm bash -ec '
     apt-get update && \
     apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev && \
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && \
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
-    apt-get install -y nodejs && \
-    npm ci && \
-    npm run build && \
+    curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none && \
+    source "$HOME/.cargo/env" && \
+    npm ci --no-audit --ignore-scripts && \
     npm run tauri:build:linux
-  "
+  '
 ```
 
 ## Build Outputs

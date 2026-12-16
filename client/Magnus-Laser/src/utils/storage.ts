@@ -1,3 +1,5 @@
+import Dexie from 'dexie'
+import { importPreferences } from './preferenceBackup'
 import {
     Bounty,
     BountyRep,
@@ -64,6 +66,7 @@ export const saveGangs = async (gangs: Gang[]): Promise<void> => {
     try {
         await db.gangs.bulkPut(gangs)
     } catch (error) {
+        if (Dexie.currentTransaction) throw error
         console.warn('Error saving gangs:', error)
     }
 }
@@ -88,6 +91,7 @@ export const saveBuildings = async (buildings: Building[]): Promise<void> => {
     try {
         await db.buildings.bulkPut(buildings)
     } catch (error) {
+        if (Dexie.currentTransaction) throw error
         console.warn('Error saving buildings:', error)
     }
 }
@@ -112,6 +116,7 @@ export const saveItems = async (items: Item[]): Promise<void> => {
     try {
         await db.items.bulkPut(items)
     } catch (error) {
+        if (Dexie.currentTransaction) throw error
         console.warn('Error saving items:', error)
     }
 }
@@ -136,6 +141,7 @@ export const saveCharacters = async (characters: Character[]): Promise<void> => 
     try {
         await db.characters.bulkPut(characters)
     } catch (error) {
+        if (Dexie.currentTransaction) throw error
         console.warn('Error saving characters:', error)
     }
 }
@@ -199,6 +205,7 @@ export const saveBounties = async (bounties: Bounty[]): Promise<void> => {
             await db.bounties.bulkPut(normalizedBounties)
         })
     } catch (error) {
+        if (Dexie.currentTransaction) throw error
         console.warn('Error saving bounties:', error)
     }
 }
@@ -529,6 +536,7 @@ export const saveFixerJobs = async (fixerJobs: FixerJob[]): Promise<void> => {
             }
         )
     } catch (error) {
+        if (Dexie.currentTransaction) throw error
         console.warn('Error saving fixer jobs:', error)
     }
 }
@@ -590,6 +598,7 @@ export const saveMapMarkers = async (markers: CustomMarker[]): Promise<void> => 
             await db.mapMarkers.bulkPut(markers)
         })
     } catch (error) {
+        if (Dexie.currentTransaction) throw error
         console.warn('Error saving map markers:', error)
     }
 }
@@ -692,161 +701,112 @@ const blobToBase64 = (blob: Blob): Promise<string> => {
 /**
  * Helper function to convert base64 string to Blob
  */
-const base64ToBlob = async (base64: string): Promise<Blob> => {
-    const response = await fetch(base64)
-    return await response.blob()
+function decodeAsset(value: unknown): Blob {
+    if (typeof value !== 'string') throw new Error('Missing asset data')
+    const header = /^data:([a-z0-9.+/-]*);base64,/i.exec(value)
+    if (!header) throw new Error('Expected an embedded asset')
+    const bytes = globalThis.atob(value.slice(header[0].length))
+    return new Blob([Uint8Array.from(bytes, (c) => c.charCodeAt(0))], { type: header[1] })
 }
 
 /**
  * Combat Simulator Data
  */
 export const loadCombatSimData = async () => {
-    try {
-        const [boardMaps, tokens, maps, walls, images, blasts, initiative, rollHistory] = await Promise.all([
-            db.boardMaps.toArray(),
-            db.tokens.toArray(),
-            db.maps.toArray(),
-            db.walls.toArray(),
-            db.images.toArray(),
-            db.blasts.toArray(),
-            db.initiative.toArray(),
-            db.rollHistory.toArray(),
-        ])
+    const [boardMaps, tokens, maps, walls, images, blasts, initiative, rollHistory] = await Promise.all([
+        db.boardMaps.toArray(),
+        db.tokens.toArray(),
+        db.maps.toArray(),
+        db.walls.toArray(),
+        db.images.toArray(),
+        db.blasts.toArray(),
+        db.initiative.toArray(),
+        db.rollHistory.toArray(),
+    ])
 
-        // Convert blobs to base64 for export
-        const mapsWithBase64 = await Promise.all(
-            maps.map(async (map) => ({
-                ...map,
-                blobData: await blobToBase64(map.blob),
-                blob: undefined, // Remove the blob property
-            }))
-        )
+    // Convert blobs to base64 for export
+    const mapsWithBase64 = await Promise.all(
+        maps.map(async (map) => ({
+            ...map,
+            blobData: await blobToBase64(map.blob),
+            blob: undefined, // Remove the blob property
+        }))
+    )
 
-        const imagesWithBase64 = await Promise.all(
-            images.map(async (image) => ({
-                ...image,
-                blobData: await blobToBase64(image.blob),
-                blob: undefined, // Remove the blob property
-            }))
-        )
+    const imagesWithBase64 = await Promise.all(
+        images.map(async (image) => ({
+            ...image,
+            blobData: await blobToBase64(image.blob),
+            blob: undefined, // Remove the blob property
+        }))
+    )
 
-        return {
-            boardMaps,
-            tokens,
-            maps: mapsWithBase64,
-            walls,
-            images: imagesWithBase64,
-            blasts,
-            initiative,
-            rollHistory,
-        }
-    } catch (error) {
-        console.warn('Error loading combat sim data:', error)
-        return {
-            boardMaps: [],
-            tokens: [],
-            maps: [],
-            walls: [],
-            images: [],
-            blasts: [],
-            initiative: [],
-            rollHistory: [],
-        }
+    return {
+        boardMaps,
+        tokens,
+        maps: mapsWithBase64,
+        walls,
+        images: imagesWithBase64,
+        blasts,
+        initiative,
+        rollHistory,
     }
 }
 
-export const saveCombatSimData = async (data: {
-    boardMaps?: Array<Record<string, unknown>>
-    tokens?: Array<Record<string, unknown>>
-    maps?: Array<Record<string, unknown>>
-    walls?: Array<Record<string, unknown>>
-    images?: Array<Record<string, unknown>>
-    blasts?: Array<Record<string, unknown>>
-    initiative?: Array<Record<string, unknown>>
-    rollHistory?: Array<Record<string, unknown>>
-}): Promise<void> => {
-    try {
-        // For import operations, clear existing data first to avoid constraint violations
-        if (data.boardMaps && data.boardMaps.length > 0) {
-            await db.boardMaps.clear()
-        }
-        if (data.tokens && data.tokens.length > 0) {
-            await db.tokens.clear()
-        }
-        if (data.maps && data.maps.length > 0) {
-            await db.maps.clear()
-        }
-        if (data.walls && data.walls.length > 0) {
-            await db.walls.clear()
-        }
-        if (data.images && data.images.length > 0) {
-            await db.images.clear()
-        }
-        if (data.blasts && data.blasts.length > 0) {
-            await db.blasts.clear()
-        }
-        if (data.initiative && data.initiative.length > 0) {
-            await db.initiative.clear()
-        }
-        if (data.rollHistory && data.rollHistory.length > 0) {
-            await db.rollHistory.clear()
-        }
+const combatTables = {
+    combatSimBoardMaps: db.boardMaps,
+    combatSimTokens: db.tokens,
+    combatSimMaps: db.maps,
+    combatSimWalls: db.walls,
+    combatSimImages: db.images,
+    combatSimBlasts: db.blasts,
+    combatSimInitiative: db.initiative,
+    combatSimRollHistory: db.rollHistory,
+}
 
-        if (data.boardMaps && data.boardMaps.length > 0) {
-            await db.boardMaps.bulkPut(data.boardMaps as never)
+const collections = {
+    gangs: saveGangs,
+    buildings: saveBuildings,
+    characters: saveCharacters,
+    items: saveItems,
+    fixerJobs: saveFixerJobs,
+    bounties: saveBounties,
+    mapMarkers: saveMapMarkers,
+}
+
+// All collections in one backup must commit together, including nested relationship updates.
+export async function restoreBackup(data: unknown) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid backup')
+    let importedCollections = 0
+    let importedRegistries = 0
+    await db.transaction('rw', db.tables, async () => {
+        for (const [key, value] of Object.entries(data)) {
+            if (key === 'preferences') {
+                const current = (await db.preferences.get(PREFERENCES_ID)) ?? DEFAULT_PREFERENCES
+                await db.preferences.put({ ...importPreferences(value, current), id: PREFERENCES_ID })
+                importedCollections++
+                continue
+            }
+            const known = Object.prototype.hasOwnProperty.call(collections, key)
+            if (!known && !Object.prototype.hasOwnProperty.call(combatTables, key)) continue
+            if (!Array.isArray(value) || value.some((row) => !row || typeof row !== 'object' || Array.isArray(row))) {
+                throw new Error(`Invalid collection: ${key}`)
+            }
+            if (known) {
+                await collections[key as keyof typeof collections](value)
+            } else if (value.length) {
+                const table = combatTables[key as keyof typeof combatTables]
+                const rows = key === 'combatSimMaps' || key === 'combatSimImages'
+                    ? value.map(({ blobData, ...row }) => ({ ...row, blob: decodeAsset(blobData) }))
+                    : value
+                await table.clear()
+                await db.table<Record<string, unknown>>(table.name).bulkPut(rows)
+            }
+            importedCollections++
+            importedRegistries += value.length
         }
-        if (data.tokens && data.tokens.length > 0) {
-            await db.tokens.bulkPut(data.tokens as never)
-        }
-        if (data.maps && data.maps.length > 0) {
-            // Convert base64 back to blobs for maps
-            const mapsWithBlobs = await Promise.all(
-                data.maps.map(async (map: Record<string, unknown>) => {
-                    if (map.blobData && !map.blob) {
-                        const blob = await base64ToBlob(map.blobData as string)
-                        return {
-                            ...map,
-                            blob,
-                            blobData: undefined, // Remove the base64 data
-                        }
-                    }
-                    return map
-                })
-            )
-            await db.maps.bulkPut(mapsWithBlobs as never)
-        }
-        if (data.walls && data.walls.length > 0) {
-            await db.walls.bulkPut(data.walls as never)
-        }
-        if (data.images && data.images.length > 0) {
-            // Convert base64 back to blobs for images
-            const imagesWithBlobs = await Promise.all(
-                data.images.map(async (image: Record<string, unknown>) => {
-                    if (image.blobData && !image.blob) {
-                        const blob = await base64ToBlob(image.blobData as string)
-                        return {
-                            ...image,
-                            blob,
-                            blobData: undefined, // Remove the base64 data
-                        }
-                    }
-                    return image
-                })
-            )
-            await db.images.bulkPut(imagesWithBlobs as never)
-        }
-        if (data.blasts && data.blasts.length > 0) {
-            await db.blasts.bulkPut(data.blasts as never)
-        }
-        if (data.initiative && data.initiative.length > 0) {
-            await db.initiative.bulkPut(data.initiative as never)
-        }
-        if (data.rollHistory && data.rollHistory.length > 0) {
-            await db.rollHistory.bulkPut(data.rollHistory as never)
-        }
-    } catch (error) {
-        console.warn('Error saving combat sim data:', error)
-    }
+    })
+    return { importedCollections, importedRegistries }
 }
 
 /**

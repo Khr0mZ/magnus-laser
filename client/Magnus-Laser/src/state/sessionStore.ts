@@ -1,7 +1,8 @@
-﻿import { RelayTransport } from '@/net/relay'
+﻿import { applySessionUpdate } from './sessionUpdates'
+import { RelayTransport } from '@/net/relay'
 import { createSignalingClient, type SignalingClient } from '@/net/signaling'
 import { WebRTCManager, type PeerEvent } from '@/net/webrtc'
-import type { GameSnapshot, PeerInfo, Role, SessionInfo, WireMsg } from '@/types/session'
+import type { GameSnapshot, HostInfo, PeerInfo, Role, SessionInfo, WireMsg } from '@/types/session'
 import { KV_KEYS, db, getKV, setKV } from '@/utils/db'
 import type {
     Blast,
@@ -18,13 +19,6 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
 type Transport = 'webrtc' | 'ws' | 'none'
-
-interface StartHostResponse {
-    code: string
-    hostId: string
-    localWsUrl: string
-    publicUrl: string
-}
 
 interface SessionRuntime {
     signaling?: SignalingClient
@@ -80,7 +74,9 @@ function isAssetChunk(v: unknown): v is AssetChunkMsg {
         isAssetRef(v.asset) &&
         typeof v.seq === 'number' &&
         typeof v.total === 'number' &&
-        typeof v.payload === 'string'
+        Number.isInteger(v.total) && v.total > 0 && v.total <= 1024 &&
+        Number.isInteger(v.seq) && v.seq >= 0 && v.seq < v.total &&
+        typeof v.payload === 'string' && v.payload.length <= 87_384
     )
 }
 
@@ -89,11 +85,11 @@ function isAssetDone(v: unknown): v is AssetDoneMsg {
 }
 
 function isAssetRequest(v: unknown): v is AssetRequestMsg {
-    return isObject(v) && v.kind === 'ASSET_REQUEST' && Array.isArray(v.assets) && v.assets.every(isAssetRef)
+    return isObject(v) && v.kind === 'ASSET_REQUEST' && Array.isArray(v.assets) && v.assets.length <= 512 && v.assets.every(isAssetRef)
 }
 
 function isCombatSimMutation(v: unknown): v is CombatSimMutationMsg {
-    return isObject(v) && v.kind === 'COMBAT_SIM_MUTATION' && Array.isArray(v.ops)
+    return isObject(v) && v.kind === 'COMBAT_SIM_MUTATION' && Array.isArray(v.ops) && v.ops.length <= 256
 }
 
 type PendingMovementMsg = {
@@ -161,16 +157,7 @@ async function buildSimpleCombatSnapshot(): Promise<GameSnapshot> {
     return snapshot
 }
 
-type TauriWindow = typeof window & {
-    __TAURI__?: {
-        core?: {
-            invoke?: (...args: unknown[]) => unknown
-        }
-    }
-}
-
-const hasTauriInvoke = () =>
-    typeof window !== 'undefined' && typeof (window as TauriWindow).__TAURI__?.core?.invoke === 'function'
+const hasTauriInvoke = () => typeof window !== 'undefined' && typeof window.__TAURI__?.core?.invoke === 'function'
 
 const SERVER_BASE_URL = 'http://localhost:8080'
 
@@ -178,10 +165,9 @@ async function checkServerAvailable(): Promise<boolean> {
     try {
         const response = await fetch(`${SERVER_BASE_URL}/health`, {
             method: 'GET',
-            headers: { 'Content-Type': 'application/json' },
+            signal: globalThis.AbortSignal.timeout(2000),
         })
-        const available = response.ok
-        return available
+        return response.ok && (await response.json()).service === 'magnus-laser'
     } catch (error) {
         console.warn('[ServerCheck] Companion server not available:', error)
         return false
@@ -223,7 +209,6 @@ interface SessionState {
     connected: boolean
     selfId?: string
     kicked: boolean
-    initFromDexie: () => Promise<void>
     setName: (name: string) => Promise<void>
     setRole: (role: Role | null) => Promise<void>
     createSession: () => Promise<void>
@@ -247,10 +232,7 @@ function clearRuntime(set: (partial: Partial<SessionState>) => void) {
     })
     runtime.disposers = []
 
-    if (runtime.fallbackTimer) {
-        clearTimeout(runtime.fallbackTimer)
-        runtime.fallbackTimer = undefined
-    }
+    cancelFallback()
 
     runtime.webrtc?.shutdown()
     runtime.signaling?.close()
@@ -268,7 +250,7 @@ function clearRuntime(set: (partial: Partial<SessionState>) => void) {
 }
 
 async function ensureStopHost() {
-    const serverAvailable = await checkServerAvailable()
+    const serverAvailable = !hasTauriInvoke() && (await checkServerAvailable())
 
     if (serverAvailable) {
         // Stop hosting on companion server
@@ -287,8 +269,13 @@ async function ensureStopHost() {
     }
 }
 
+function cancelFallback() {
+    if (runtime.fallbackTimer !== undefined) clearTimeout(runtime.fallbackTimer)
+    runtime.fallbackTimer = undefined
+}
+
 function scheduleFallback(set: (partial: Partial<SessionState>) => void) {
-    if (runtime.fallbackTimer) clearTimeout(runtime.fallbackTimer)
+    cancelFallback()
     runtime.fallbackTimer = Number(
         setTimeout(() => {
             set({ transport: 'ws', connected: true })
@@ -314,7 +301,11 @@ function handlePresence(peers: PeerInfo[], set: (partial: Partial<SessionState>)
     set({ peers: mergedPeers })
     const peerIds = new Set(peers.map((p) => p.id))
     Array.from(runtime.offeredPeers).forEach((peerId) => {
-        if (!peerIds.has(peerId)) runtime.offeredPeers.delete(peerId)
+        if (!peerIds.has(peerId)) {
+            runtime.offeredPeers.delete(peerId)
+            runtime.rtcConnectedPeers.delete(peerId)
+            runtime.webrtc?.closePeer(peerId)
+        }
     })
     if (!runtime.selfId) return
     if (role !== 'dm' || !runtime.webrtc) {
@@ -333,10 +324,7 @@ async function handlePeerEvent(
     get: () => SessionState
 ) {
     if (event.type === 'connected') {
-        if (runtime.fallbackTimer) {
-            clearTimeout(runtime.fallbackTimer)
-            runtime.fallbackTimer = undefined
-        }
+        cancelFallback()
         runtime.rtcConnectedPeers.add(event.peerId)
         set({ transport: 'webrtc', connected: true })
         // Update peer connected status
@@ -430,7 +418,11 @@ async function handlePeerEvent(
         const updatedPeers = peers.map((peer) => (peer.id === event.peerId ? { ...peer, connected: false } : peer))
         set({ peers: updatedPeers })
     } else if (event.type === 'message') {
-        await handleInboundMessage('webrtc', event.payload, set, get)
+        const { session, role, peers } = get()
+        const sender = peers.find((peer) => peer.id === event.peerId)
+        if (!sender || event.payload?.t !== 'ACTION') return
+        if (role === 'dm' ? sender.role !== 'player' : sender.id !== session?.hostId) return
+        await handleInboundMessage('webrtc', { ...event.payload, actor: sender.id }, set, get)
     }
 }
 
@@ -453,26 +445,9 @@ async function handleInboundMessage(
             break
         }
         case 'JOIN_OK': {
-            // Fallback: if youAre is missing, try to get info from peers
-            let youAre = msg.youAre
-            if (!youAre && msg.peers) {
-                // Find the player peer (assuming we're the player)
-                const selfPeer = msg.peers.find((p) => p.role === 'player')
-                if (selfPeer) {
-                    youAre = {
-                        id: selfPeer.id,
-                        role: selfPeer.role,
-                        name: selfPeer.name,
-                        connected: selfPeer.connected,
-                    }
-                }
-            }
-            // Final fallback
-            youAre = youAre || { id: 'unknown-player', role: 'player' as const, name: 'Player', connected: false }
-            if (!youAre) {
-                console.warn('JOIN_OK received without youAre data')
-                break
-            }
+            // Accept the original wire format during upgrades.
+            const youAre = msg.youAre ?? (msg as { you_are?: PeerInfo }).you_are
+            if (!youAre || youAre.role !== 'player' || runtime.hosting) break
             runtime.selfId = youAre.id
             const hostPeer = msg.peers.find((peer) => peer.role === 'dm')
             set({
@@ -505,7 +480,9 @@ async function handleInboundMessage(
             break
         }
         case 'JOIN_DENY': {
-            set({ connected: false })
+            clearRuntime(set)
+            set({ session: undefined, selfId: undefined, peers: [] })
+            await setKV(KV_KEYS.lastSessionCode, '')
             break
         }
         case 'PRESENCE': {
@@ -513,11 +490,11 @@ async function handleInboundMessage(
             break
         }
         case 'STATE_SNAPSHOT': {
-            void get().applySnapshot(msg.snapshot)
+            if (!runtime.hosting) void get().applySnapshot(msg.snapshot)
             break
         }
         case 'STATE_PATCH': {
-            void get().applyPatch(msg.base, msg.patch)
+            if (!runtime.hosting) void get().applyPatch(msg.base, msg.patch)
             break
         }
         case 'ACTION': {
@@ -525,7 +502,8 @@ async function handleInboundMessage(
             try {
                 const actorId = msg.actor
                 const actorPeer = state.peers.find((p) => p.id === actorId)
-                const actorName = actorPeer?.name ?? ''
+                if (!actorPeer || !actorPeer.name) break
+                const actorName = actorPeer.name
                 const payload: unknown = msg.action
                 // Handle PENDING_MOVEMENT actions (broadcast to all players when received by DM)
                 if (isPendingMovement(payload)) {
@@ -599,6 +577,7 @@ async function handleInboundMessage(
                 if (state.role !== 'dm') {
                     if (isAssetChunk(payload)) {
                         const key = `${payload.asset.type}:${payload.asset.id}:${payload.asset.hash}`
+                        if (!runtime.assetBuffers.has(key) && runtime.assetBuffers.size >= 8) break
                         const entry = runtime.assetBuffers.get(key) ?? {
                             type: payload.asset.type,
                             id: payload.asset.id,
@@ -606,8 +585,8 @@ async function handleInboundMessage(
                             chunks: [],
                             total: payload.total,
                         }
+                        if (entry.total !== payload.total) break
                         entry.chunks[payload.seq] = payload.payload
-                        entry.total = payload.total
                         runtime.assetBuffers.set(key, entry)
                         break
                     }
@@ -616,6 +595,7 @@ async function handleInboundMessage(
                         const entry = runtime.assetBuffers.get(key)
                         if (entry) {
                             try {
+                                if (entry.chunks.filter(Boolean).length !== entry.total) throw new Error('Incomplete asset')
                                 const binaries = entry.chunks.map((b64) => globalThis.atob(b64))
                                 const totalLen = binaries.reduce((acc, bin) => acc + bin.length, 0)
                                 const bytes = new Uint8Array(totalLen)
@@ -680,122 +660,6 @@ async function handleInboundMessage(
                     // This reuses the already established WebRTC connection
                     if (!runtime.webrtc || !runtime.rtcConnectedPeers.has(actorId)) {
                         return
-                    }
-                    const peer = get().peers.find((p) => p.id === actorId)
-                    if (peer && !runtime.webrtc) {
-                        runtime.webrtc = new WebRTCManager({
-                            selfId: runtime.selfId ?? '',
-                            sendSignal: (msg: WireMsg) => runtime.signaling?.send(msg),
-                            onPeerEvent: (event: PeerEvent) => {
-                                if (event.type === 'connected') {
-                                    runtime.rtcConnectedPeers.add(event.peerId)
-                                    set({ connected: true })
-
-                                    // When a player connects via WebRTC, proactively send them any assets they might need
-                                    // This works around the signaling server not broadcasting ACTION messages
-                                    const connectedPeer = get().peers.find((p) => p.id === event.peerId)
-                                    if (connectedPeer && connectedPeer.role === 'player') {
-                                        // Send assets proactively since ASSET_REQUEST via signaling doesn't work
-                                        setTimeout(async () => {
-                                            try {
-                                                if (!runtime.webrtc || !runtime.rtcConnectedPeers.has(event.peerId)) {
-                                                    return
-                                                }
-
-                                                // Get all maps and images from DM's database
-                                                const [maps, images] = await Promise.all([
-                                                    db.maps.toArray(),
-                                                    db.images.toArray(),
-                                                ])
-
-                                                // Helper function to send a single asset
-                                                const sendAsset = async (asset: AssetRef, blob: Blob) => {
-                                                    try {
-                                                        const arrayBuf = await blob.arrayBuffer()
-                                                        const bytes = new Uint8Array(arrayBuf)
-                                                        const chunkSize = 64 * 1024
-                                                        const total = Math.ceil(bytes.byteLength / chunkSize)
-
-                                                        for (let seq = 0; seq < total; seq++) {
-                                                            const start = seq * chunkSize
-                                                            const end = Math.min(start + chunkSize, bytes.byteLength)
-                                                            const slice = bytes.subarray(start, end)
-                                                            let binary = ''
-                                                            for (let i = 0; i < slice.length; i++)
-                                                                binary += String.fromCharCode(slice[i])
-                                                            const b64 = globalThis.btoa(binary)
-
-                                                            // Backpressure: if bufferedAmount is large, wait to drain
-                                                            if (
-                                                                runtime.webrtc &&
-                                                                runtime.webrtc.getBufferedAmount(event.peerId) >
-                                                                    1_000_000
-                                                            ) {
-                                                                await runtime.webrtc.waitForDrain(event.peerId, 512_000)
-                                                            }
-
-                                                            runtime.webrtc?.sendToPeer(event.peerId, {
-                                                                t: 'ACTION',
-                                                                id: `${asset.id}:${seq}`,
-                                                                actor: runtime.selfId ?? 'dm',
-                                                                action: {
-                                                                    kind: 'ASSET_CHUNK',
-                                                                    asset,
-                                                                    seq,
-                                                                    total,
-                                                                    payload: b64,
-                                                                },
-                                                            } as WireMsg)
-                                                        }
-
-                                                        runtime.webrtc?.sendToPeer(event.peerId, {
-                                                            t: 'ACTION',
-                                                            id: `${asset.id}:done`,
-                                                            actor: runtime.selfId ?? 'dm',
-                                                            action: { kind: 'ASSET_DONE', asset },
-                                                        } as WireMsg)
-                                                    } catch (error) {
-                                                        console.warn(
-                                                            '[SessionStore] Failed to send asset',
-                                                            asset,
-                                                            'to player:',
-                                                            error
-                                                        )
-                                                    }
-                                                }
-
-                                                // Send all maps and images proactively
-                                                for (const map of maps) {
-                                                    if (map.blob) {
-                                                        await sendAsset(
-                                                            { type: 'map', id: map.id, hash: map.hash || '' },
-                                                            map.blob
-                                                        )
-                                                    }
-                                                }
-
-                                                for (const image of images) {
-                                                    if (image.blob) {
-                                                        await sendAsset(
-                                                            { type: 'image', id: image.id, hash: image.hash || '' },
-                                                            image.blob
-                                                        )
-                                                    }
-                                                }
-                                            } catch (error) {
-                                                console.warn('[SessionStore] Failed to send assets to player:', error)
-                                            }
-                                        }, 1000)
-                                    }
-                                } else if (event.type === 'disconnected') {
-                                    runtime.rtcConnectedPeers.delete(event.peerId)
-                                    if (runtime.rtcConnectedPeers.size === 0) {
-                                        set({ connected: false })
-                                    }
-                                }
-                            },
-                            polite: true,
-                        })
                     }
                     // Since signaling server doesn't broadcast ACTION messages, try to send assets via WebRTC if connected
                     // If not connected, we'll rely on proactive sending when players connect
@@ -868,7 +732,9 @@ async function handleInboundMessage(
                                 // Build changes without id to satisfy types and linter
                                 const rest: Partial<import('@/views/CombatSim/utils/types').Blast> = { ...recTyped }
                                 delete (rest as { id?: string }).id
-                                await db.blasts.update(id, rest)
+                                const existing = await db.blasts.get(id)
+                                const updated = existing && applySessionUpdate(existing, rest)
+                                if (updated) await db.blasts.put(updated)
                             }
                         } else if (op.op === 'delete') {
                             const id = (recAny as { id?: string }).id
@@ -876,66 +742,18 @@ async function handleInboundMessage(
                         }
                     } else if (op.table === 'tokens') {
                         const rec = op.record as Record<string, unknown>
-                        if (!rec?.id) continue
+                        if (typeof rec?.id !== 'string') continue
                         const existing = await db.tokens.get(rec.id as string)
                         const owner =
                             (existing as { owner?: string } | undefined)?.owner ?? (rec as { owner?: string }).owner
-                        if (owner && actorName && owner !== actorName) continue
+                        if (owner && owner !== actorName) continue
                         if (op.op === 'update') {
                             const { id, ...changes } = rec
 
-                            // Handle array element updates (e.g., stats.actions.0.currentAmmo)
-                            // by fetching current token and applying changes manually
-                            const currentToken = await db.tokens.get(id as string)
-                            if (currentToken) {
-                                let updatedToken = { ...currentToken }
-
-                                // Apply changes, handling nested array updates
-                                function applyChanges(
-                                    obj: Record<string, unknown>,
-                                    changes: Record<string, unknown>,
-                                    path: string[] = []
-                                ): void {
-                                    for (const [key, value] of Object.entries(changes)) {
-                                        if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-                                            // Nested object, recurse
-                                            if (!obj[key]) obj[key] = {}
-                                            applyChanges(
-                                                obj[key] as Record<string, unknown>,
-                                                value as Record<string, unknown>,
-                                                [...path, key]
-                                            )
-                                        } else if (key.includes('.')) {
-                                            // Handle dotted keys like 'stats.actions.0.currentAmmo'
-                                            const parts = key.split('.')
-                                            let current: Record<string, unknown> | unknown[] = obj
-                                            for (let i = 0; i < parts.length - 1; i++) {
-                                                const part = parts[i]
-                                                if (part.match(/^\d+$/)) {
-                                                    // Array index
-                                                    const index = parseInt(part)
-                                                    if (!Array.isArray(current)) current = []
-                                                    const arr = current as unknown[]
-                                                    while (arr.length <= index) arr.push({})
-                                                    current = arr[index] as Record<string, unknown>
-                                                } else {
-                                                    // Object property
-                                                    const obj = current as Record<string, unknown>
-                                                    if (!obj[part]) obj[part] = {}
-                                                    current = obj[part] as Record<string, unknown>
-                                                }
-                                            }
-                                            const finalObj = current as Record<string, unknown>
-                                            finalObj[parts[parts.length - 1]] = value
-                                        } else {
-                                            obj[key] = value
-                                        }
-                                    }
-                                }
-
-                                applyChanges(updatedToken, changes)
-                                await db.tokens.put(updatedToken)
-                            }
+                            if (!existing) continue
+                            const updated = applySessionUpdate(existing, changes)
+                            if (!updated) continue
+                            await db.tokens.put(updated)
 
                             // Dispatch cleanup event for pending movements if token moved
                             if (changes.x !== undefined || changes.y !== undefined) {
@@ -974,7 +792,7 @@ async function handleInboundMessage(
                         if (value !== undefined && tokenId) {
                             const tok = await db.tokens.get(tokenId)
                             const owner = (tok as { owner?: string } | undefined)?.owner
-                            if (owner && actorName && owner !== actorName) continue
+                            if (owner && owner !== actorName) continue
                             next.initiativeRolls = { ...(next.initiativeRolls ?? {}), [tokenId]: value }
                         }
                         if (rec?.advance === true) {
@@ -982,7 +800,7 @@ async function handleInboundMessage(
                             if (current?.activeTokenId) {
                                 const activeTok = await db.tokens.get(current.activeTokenId)
                                 const owner = (activeTok as { owner?: string } | undefined)?.owner
-                                if (owner && actorName && owner !== actorName) continue
+                                if (owner && owner !== actorName) continue
                             }
                             const rolls = next.initiativeRolls || {}
                             // Build candidate list from map tokens
@@ -1050,6 +868,7 @@ async function handleInboundMessage(
                 await setKV(KV_KEYS.lastSessionCode, '')
                 await setKV(KV_KEYS.publicUrl, '')
             } else if (msg.code === 'KICKED') {
+                await get().leaveSession()
                 set({ kicked: true })
             }
             break
@@ -1069,7 +888,7 @@ async function handleInboundMessage(
 
 async function startHost(
     name: string,
-    hostInfo: StartHostResponse,
+    hostInfo: HostInfo,
     set: (partial: Partial<SessionState>) => void,
     get: () => SessionState
 ) {
@@ -1107,6 +926,7 @@ async function startHost(
     runtime.disposers.push(
         signaling.onMessage(async (msg) => await handleInboundMessage('ws', msg, set, get)),
         signaling.onClose(() => {
+            cancelFallback()
             const state = get()
             if (runtime.rtcConnectedPeers.size > 0) {
                 set({ connected: true, transport: 'webrtc' })
@@ -1120,7 +940,7 @@ async function startHost(
         })
     )
 
-    signaling.send({ t: 'CREATE_SESSION' })
+    signaling.send({ t: 'CREATE_SESSION', hostToken: hostInfo.hostToken })
 }
 
 async function startJoiner(
@@ -1146,6 +966,7 @@ async function startJoiner(
     runtime.disposers.push(
         signaling.onMessage(async (msg) => await handleInboundMessage('ws', msg, set, get)),
         signaling.onClose(() => {
+            cancelFallback()
             const state = get()
             if (runtime.rtcConnectedPeers.size > 0) {
                 set({ connected: true, transport: 'webrtc' })
@@ -1165,7 +986,6 @@ async function startJoiner(
 
 type SessionActions = {
     initAutoReconnect: () => Promise<void>
-    initFromDexie: () => Promise<void>
     setName: (name: string) => Promise<void>
     setRole: (role: Role | null) => Promise<void>
     createSession: () => Promise<void>
@@ -1209,50 +1029,15 @@ export const useSession = create<SessionStore>()(
                         getKV<string>(KV_KEYS.displayName),
                     ])
 
+                    if (runtime.signaling || runtime.hosting) return
+                    set({ role: role ?? null, displayName: name ?? '' })
                     // Auto-reconnect player if there's a stored session
-                    if (code && role === 'player') {
-                        const displayName = name || 'Player'
+                    if (code && /^[a-z0-9-]{1,63}$/i.test(code) && role === 'player') {
                         const url = `https://${code}.trycloudflare.com`
-                        await startJoiner(displayName, code, url, set, get)
+                        await get().joinSession(code, url)
                     }
                 } catch (err) {
                     console.warn('Failed to auto-reconnect:', err)
-                }
-            },
-
-            initFromDexie: async () => {
-                const [name, role, code, lastSnap, publicUrl] = await Promise.all([
-                    getKV<string>(KV_KEYS.displayName),
-                    getKV<Role | null>(KV_KEYS.lastRole),
-                    getKV<string>(KV_KEYS.lastSessionCode),
-                    getKV<{ version: number; snapshot: GameSnapshot }>(KV_KEYS.lastSnapshot),
-                    getKV<string>(KV_KEYS.publicUrl),
-                ])
-                if (name) set({ displayName: name })
-                if (role) set({ role })
-                if (lastSnap) set({ snapshot: lastSnap.snapshot })
-
-                // Auto-reconnect player if there's a stored session
-                if (code && role === 'player') {
-                    try {
-                        const url = `https://${code}.trycloudflare.com`
-                        await startJoiner(name || 'Player', code, url, set, get)
-                    } catch (err) {
-                        console.warn('Failed to auto-reconnect player:', err)
-                        // Clear the stored session data if auto-reconnect fails
-                        await setKV(KV_KEYS.lastSessionCode, '')
-                        await setKV(KV_KEYS.publicUrl, '')
-                    }
-                } else if (code) {
-                    // For DMs or unknown roles, just restore the session object
-                    set({
-                        session: {
-                            code,
-                            hostId: '',
-                            createdAt: Date.now(),
-                            publicUrl: publicUrl || '',
-                        },
-                    })
                 }
             },
 
@@ -1274,8 +1059,8 @@ export const useSession = create<SessionStore>()(
                     throw new Error('Only the DM can create a session')
                 }
 
-                const serverAvailable = await checkServerAvailable()
                 const tauriAvailable = hasTauriInvoke()
+                const serverAvailable = !tauriAvailable && (await checkServerAvailable())
 
                 if (!serverAvailable && !tauriAvailable) {
                     console.error('[CreateSession] Error: No hosting method available')
@@ -1284,26 +1069,41 @@ export const useSession = create<SessionStore>()(
                     )
                 }
 
-                const name = displayName || 'Game Master'
+                const name = displayName.trim() || 'Game Master'
                 clearRuntime(set)
 
-                let hostInfo: StartHostResponse
+                let hostInfo: HostInfo
                 if (serverAvailable) {
                     // Use companion server
-                    hostInfo = await callServerAPI<StartHostResponse>('/api/host/start', 'POST', {})
+                    hostInfo = await callServerAPI<HostInfo>('/api/host/start', 'POST', {})
                 } else {
                     // Use Tauri
-                    hostInfo = await invoke<StartHostResponse>('start_host', { provider: null })
+                    hostInfo = await invoke<HostInfo>('start_host', { provider: null })
                 }
 
-                await startHost(name, hostInfo, set, get)
+                try {
+                    if (!hostInfo.hostToken) throw new Error('Please update the companion server')
+                    await startHost(name, hostInfo, set, get)
+                } catch (error) {
+                    clearRuntime(set)
+                    set({ session: undefined, selfId: undefined, peers: [] })
+                    await ensureStopHost()
+                    throw error
+                }
             },
 
             joinSession: async (code, url) => {
-                const name = get().displayName || 'Player'
-                if (!code) throw new Error('Session code is required')
+                const name = get().displayName.trim() || 'Player'
+                if (!/^[a-z0-9-]{1,63}$/i.test(code)) throw new Error('Invalid session code')
+                if (runtime.hosting) await ensureStopHost()
                 clearRuntime(set)
-                await startJoiner(name, code, url, set, get)
+                try {
+                    await startJoiner(name, code, url, set, get)
+                } catch (error) {
+                    clearRuntime(set)
+                    set({ session: undefined, peers: [], selfId: undefined })
+                    throw error
+                }
             },
 
             leaveSession: async () => {
@@ -1316,14 +1116,13 @@ export const useSession = create<SessionStore>()(
                     selfId: undefined,
                 })
                 // Clear the last session code and public URL when leaving
+                if (wasHosting) await ensureStopHost()
                 await setKV(KV_KEYS.lastSessionCode, '')
                 await setKV(KV_KEYS.publicUrl, '')
-                if (wasHosting) {
-                    await ensureStopHost()
-                }
             },
 
             clearSession: async () => {
+                if (runtime.hosting) await ensureStopHost()
                 clearRuntime(set)
                 set({
                     session: undefined,
@@ -1332,6 +1131,7 @@ export const useSession = create<SessionStore>()(
                     selfId: undefined,
                     transport: 'none',
                     connected: false,
+                    kicked: false,
                 })
                 // Clear stored session data
                 await setKV(KV_KEYS.lastSessionCode, '')
@@ -1394,8 +1194,7 @@ export const useSession = create<SessionStore>()(
                     throw new Error('Only DMs can kick players')
                 }
 
-                const serverAvailable = await checkServerAvailable()
-                if (serverAvailable) {
+                if (!hasTauriInvoke()) {
                     await callServerAPI('/api/host/kick', 'POST', { peerId })
                 } else {
                     await invoke('kick_player', { peerId })
@@ -1406,15 +1205,11 @@ export const useSession = create<SessionStore>()(
         }),
         {
             name: 'ml-session-volatile',
+            version: 1,
+            migrate: () => ({ displayName: '', role: null }),
             partialize: (state) => ({
                 displayName: state.displayName,
                 role: state.role,
-                session: state.session,
-                peers: state.peers,
-                snapshot: state.snapshot,
-                transport: state.transport,
-                connected: state.connected,
-                selfId: state.selfId,
             }),
         }
     )

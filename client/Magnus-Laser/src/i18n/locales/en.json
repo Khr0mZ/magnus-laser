@@ -1067,7 +1067,7 @@
         "geminiApiKeyLabel": "Gemini Key",
         "apiKeyLabel": "API Key",
         "apiKeyPlaceholder": "Enter your Hugging Face API key",
-        "apiKeySecurityNote": "Your API key is stored locally on your rig and never sent to our servers.",
+        "apiKeySecurityNote": "Keys are stored on this device and sent to the corresponding provider when used. JSON backups exclude keys and preserve your local keys on import.",
         "display": "Display",
         "readerMode": "Cyberpunk Mode",
         "enableAnimations": "Visual FX",

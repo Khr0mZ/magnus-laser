@@ -1,23 +1,12 @@
 use regex::Regex;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::{
-    io::AsyncBufReadExt,
-    process::Child,
-    time,
-};
-use std::path::PathBuf;
+use tokio::{io::AsyncBufReadExt, process::Child, time};
 
-
-#[derive(Debug, Clone, Copy)]
-pub enum TunnelProvider {
-    Cloudflared,
-}
+const CLOUDFLARED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cloudflared"));
 
 #[derive(Debug, Error)]
 pub enum TunnelError {
-    #[error("cloudflared binary not found")]
-    CloudflaredMissing,
     #[error("failed to discover public url from tunnel")]
     UrlNotFound,
     #[error("command exited early")]
@@ -29,6 +18,7 @@ pub enum TunnelError {
 pub struct TunnelHandle {
     child: Child,
     pub public_url: String,
+    _temp_dir: tempfile::TempDir,
 }
 
 impl TunnelHandle {
@@ -38,84 +28,30 @@ impl TunnelHandle {
     }
 }
 
-impl Drop for TunnelHandle {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
+pub async fn spawn_tunnel(target: &str) -> Result<TunnelHandle, TunnelError> {
+    let mut directory = tempfile::Builder::new();
+    directory.prefix("magnus-laser-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        directory.permissions(std::fs::Permissions::from_mode(0o700));
     }
-}
-
-fn find_cloudflared_binary() -> Result<PathBuf, TunnelError> {
-    // Determine the expected filename based on platform
-    let target_triple = if cfg!(target_os = "windows") {
-        "x86_64-pc-windows-msvc.exe"
-    } else if cfg!(target_os = "macos") {
-        "x86_64-apple-darwin"
-    } else if cfg!(target_os = "linux") {
-        "x86_64-unknown-linux-gnu"
+    let temp_dir = directory.tempdir()?;
+    let temp_path = temp_dir.path().join(if cfg!(windows) {
+        "cloudflared.exe"
     } else {
-        return Err(TunnelError::CloudflaredMissing);
-    };
-
-    let binary_name = format!("cloudflared-{}", target_triple);
-
-    // Try multiple locations:
-    // 1. Relative to executable (for installed binaries)
-    // 2. Relative to current working directory (for development)
-    // 3. Using CARGO_MANIFEST_DIR environment variable (for cargo builds)
-    
-    let mut possible_paths = Vec::new();
-    
-    // Try relative to executable
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            possible_paths.push(exe_dir.join("bin").join(&binary_name));
-            // Also try same directory as executable
-            possible_paths.push(exe_dir.join(&binary_name));
-        }
-    }
-    
-    // Try relative to current working directory
-    if let Ok(cwd) = std::env::current_dir() {
-        possible_paths.push(cwd.join("bin").join(&binary_name));
-        possible_paths.push(cwd.join(&binary_name));
-    }
-    
-    // Try using CARGO_MANIFEST_DIR (set during cargo build)
-    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let manifest_path = PathBuf::from(manifest_dir);
-        possible_paths.push(manifest_path.join("bin").join(&binary_name));
-    }
-    
-    // Try using env!("CARGO_MANIFEST_DIR") at compile time
-    let compile_time_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    possible_paths.push(compile_time_manifest.join("bin").join(&binary_name));
-
-    // Check each possible path
-    for path in possible_paths {
-        if path.exists() {
-            println!("Found cloudflared binary at: {}", path.display());
-            return Ok(path);
-        }
+        "cloudflared"
+    });
+    tokio::fs::write(&temp_path, CLOUDFLARED).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o700)).await?;
     }
 
-    println!("Cloudflared binary not found. Searched for: {}", binary_name);
-    Err(TunnelError::CloudflaredMissing)
-}
-
-pub async fn spawn_tunnel(_provider: TunnelProvider, target: &str) -> Result<TunnelHandle, TunnelError> {
-    spawn_cloudflared(target).await
-}
-
-async fn spawn_cloudflared(target: &str) -> Result<TunnelHandle, TunnelError> {
-    // Find the cloudflared binary in the bin directory
-    let cloudflared_path = find_cloudflared_binary()?;
-
-    println!("Using cloudflared binary at: {}", cloudflared_path.display());
-    println!("Spawning cloudflared with args: tunnel --url {} --no-autoupdate", target);
-
-    // Use tokio::process::Command to spawn the binary
-    let mut command = tokio::process::Command::new(&cloudflared_path);
+    let mut command = tokio::process::Command::new(&temp_path);
     command
+        .kill_on_drop(true)
         .args(["tunnel", "--url", target, "--no-autoupdate"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -126,10 +62,7 @@ async fn spawn_cloudflared(target: &str) -> Result<TunnelHandle, TunnelError> {
         command.creation_flags(0x08000000);
     }
 
-    let mut child = command.spawn().map_err(|e| {
-        println!("Failed to spawn cloudflared: {}", e);
-        TunnelError::CommandExited
-    })?;
+    let mut child = command.spawn()?;
 
     let stdout = child.stdout.take().ok_or(TunnelError::CommandExited)?;
     let stderr = child.stderr.take().ok_or(TunnelError::CommandExited)?;
@@ -137,14 +70,13 @@ async fn spawn_cloudflared(target: &str) -> Result<TunnelHandle, TunnelError> {
     let mut stdout_reader = tokio::io::BufReader::new(stdout).lines();
     let mut stderr_reader = tokio::io::BufReader::new(stderr).lines();
 
-    let url_regex = Regex::new(r"https://[a-zA-Z0-9\-.]+\.trycloudflare\.com").unwrap();
+    let url_regex = Regex::new(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com").unwrap();
 
     let public_url = time::timeout(Duration::from_secs(20), async {
         loop {
             tokio::select! {
                 line = stdout_reader.next_line() => {
                     if let Some(line) = line? {
-                        println!("cloudflared stdout: {}", line);
                         if let Some(found) = url_regex.find(&line) {
                             return Ok(found.as_str().to_string());
                         }
@@ -154,7 +86,6 @@ async fn spawn_cloudflared(target: &str) -> Result<TunnelHandle, TunnelError> {
                 }
                 line = stderr_reader.next_line() => {
                     if let Some(line) = line? {
-                        println!("cloudflared stderr: {}", line);
                         if let Some(found) = url_regex.find(&line) {
                             return Ok(found.as_str().to_string());
                         }
@@ -169,5 +100,18 @@ async fn spawn_cloudflared(target: &str) -> Result<TunnelHandle, TunnelError> {
     .await
     .map_err(|_| TunnelError::UrlNotFound)??;
 
-    Ok(TunnelHandle { child, public_url })
+    // Keep draining both pipes while the tunnel runs without logging join URLs.
+    drain(stdout_reader.into_inner());
+    drain(stderr_reader.into_inner());
+    Ok(TunnelHandle {
+        child,
+        public_url,
+        _temp_dir: temp_dir,
+    })
+}
+
+fn drain(mut pipe: impl tokio::io::AsyncRead + Send + Unpin + 'static) {
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+    });
 }

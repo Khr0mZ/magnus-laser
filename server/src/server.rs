@@ -1,737 +1,363 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Arc,
-    time::{Duration, Instant},
-};
-
+use crate::HostInfo;
 use axum::{
-    extract::ws::{Message, WebSocket},
-    extract::State,
-    extract::WebSocketUpgrade,
+    extract::{
+        ws::{Message, WebSocket},
+        State, WebSocketUpgrade,
+    },
     response::IntoResponse,
     routing::get,
     Router,
 };
-use futures::{SinkExt, StreamExt};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{mpsc, RwLock};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use serde_json::{json, Value};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, Mutex},
+    task::JoinHandle,
+    time::timeout,
+};
 use uuid::Uuid;
 
-const ROOM_TTL: Duration = Duration::from_secs(60 * 60 * 2);
+const MAX_PEERS: usize = 32;
+// Only the DM sends full snapshots with embedded maps.
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+const MAX_ACTION: usize = 1024 * 1024;
+const MAX_QUEUE: usize = 16;
 
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Role {
+enum Role {
     Dm,
     Player,
 }
 
-impl Role {
-    pub fn is_dm(&self) -> bool {
-        matches!(self, Role::Dm)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct PeerInfo {
-    pub id: String,
-    pub name: String,
-    pub role: Role,
-    pub connected: bool,
-}
-
-#[derive(Clone)]
-pub struct RoomSeed {
-    pub code: String,
-    pub host_id: String,
-}
-
-#[derive(Debug, Error)]
-#[allow(dead_code)]
-pub enum ServerError {
-    #[error("no pending room seed available")]
-    MissingSeed,
-    #[error("rooms at capacity")]
-    Capacity,
-    #[error("room not found")]
-    RoomNotFound,
-    #[error("room code mismatch")]
-    JoinDenied,
-    #[error("peer not registered in room")]
-    UnknownPeer,
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(tag = "t")]
-enum InboundMsg {
-    #[serde(rename = "HELLO")]
-    Hello { name: String, role: Role },
-    #[serde(rename = "CREATE_SESSION")]
-    CreateSession,
-    #[serde(rename = "JOIN_SESSION")]
-    JoinSession { code: String, name: String },
-    #[serde(rename = "ACTION")]
-    Action { id: String, actor: String, action: serde_json::Value },
-    #[serde(rename = "STATE_SNAPSHOT")]
-    StateSnapshot { snapshot: serde_json::Value },
-    #[serde(rename = "STATE_PATCH")]
-    StatePatch { base: u64, patch: serde_json::Value },
-    #[serde(rename = "RTC_OFFER")]
+#[derive(Deserialize)]
+#[serde(tag = "t", rename_all = "SCREAMING_SNAKE_CASE")]
+enum Inbound {
+    Hello {
+        name: String,
+        role: Role,
+    },
+    CreateSession {
+        #[serde(rename = "hostToken")]
+        host_token: String,
+    },
+    JoinSession {
+        code: String,
+        name: String,
+    },
+    Action {
+        id: String,
+        action: Value,
+    },
+    StateSnapshot {
+        snapshot: Value,
+    },
+    StatePatch {
+        base: u64,
+        patch: Value,
+    },
     RtcOffer {
-        from: String,
         to: String,
-        sdp: serde_json::Value,
+        sdp: Value,
     },
-    #[serde(rename = "RTC_ANSWER")]
     RtcAnswer {
-        from: String,
         to: String,
-        sdp: serde_json::Value,
+        sdp: Value,
     },
-    #[serde(rename = "RTC_ICE")]
     RtcIce {
-        from: String,
         to: String,
-        candidate: serde_json::Value,
+        candidate: Value,
     },
-    #[serde(rename = "PING")]
     Ping,
-    #[serde(rename = "PONG")]
     Pong,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(tag = "t")]
-pub enum OutboundMsg {
-    #[serde(rename = "SESSION_CREATED")]
-    SessionCreated { code: String, #[serde(rename = "host_id")] host_id: String },
-    #[serde(rename = "JOIN_OK")]
-    JoinOk { peers: Vec<PeerInfo>, #[serde(rename = "you_are")] you_are: PeerInfo },
-    #[serde(rename = "JOIN_DENY")]
-    JoinDeny { reason: String },
-    #[serde(rename = "PRESENCE")]
-    Presence { peers: Vec<PeerInfo> },
-    #[serde(rename = "ACTION")]
-    Action { id: String, actor: String, action: serde_json::Value },
-    #[serde(rename = "STATE_SNAPSHOT")]
-    StateSnapshot { snapshot: serde_json::Value },
-    #[serde(rename = "STATE_PATCH")]
-    StatePatch { base: u64, patch: serde_json::Value },
-    #[serde(rename = "RTC_OFFER")]
-    RtcOffer {
-        from: String,
-        to: String,
-        sdp: serde_json::Value,
-    },
-    #[serde(rename = "RTC_ANSWER")]
-    RtcAnswer {
-        from: String,
-        to: String,
-        sdp: serde_json::Value,
-    },
-    #[serde(rename = "RTC_ICE")]
-    RtcIce {
-        from: String,
-        to: String,
-        candidate: serde_json::Value,
-    },
-    #[serde(rename = "PONG")]
-    Pong,
-    #[serde(rename = "ERROR")]
-    Error { code: String, message: String },
+#[derive(Serialize)]
+struct Peer {
+    id: String,
+    name: String,
+    role: Role,
+    connected: bool,
+    #[serde(skip)]
+    sender: mpsc::Sender<Message>,
 }
 
-impl OutboundMsg {
-    fn to_message(&self) -> Message {
-        let text = serde_json::to_string(self).unwrap_or_else(|_| "{\"t\":\"ERROR\",\"code\":\"SERDE\",\"message\":\"serialization\"}".into());
-        Message::Text(text)
-    }
-}
-
-#[derive(Default)]
-pub struct RoomManager {
-    seeds: VecDeque<RoomSeed>,
-    rooms: HashMap<String, Room>,
-}
-
+// A listener serves one room. No control routes are mounted on it.
 struct Room {
     code: String,
     host_id: String,
-    last_activity: Instant,
-    peers: HashMap<String, PeerEntry>,
+    host_token: Option<String>,
+    peers: HashMap<String, Peer>,
 }
 
-struct PeerEntry {
-    info: PeerInfo,
-    sender: mpsc::UnboundedSender<OutboundMsg>,
+fn message(value: Value) -> Message {
+    Message::Text(value.to_string().into())
+}
+
+fn error(code: &str, description: &str) -> Message {
+    message(json!({"t":"ERROR", "code":code, "message":description}))
 }
 
 impl Room {
-    fn new(seed: RoomSeed, host_info: PeerInfo, host_sender: mpsc::UnboundedSender<OutboundMsg>) -> Self {
-        let mut peers = HashMap::new();
-        peers.insert(
-            host_info.id.clone(),
-            PeerEntry {
-                info: host_info,
-                sender: host_sender,
-            },
-        );
+    fn new(info: &HostInfo) -> Self {
         Self {
-            host_id: seed.host_id,
-            code: seed.code,
-            last_activity: Instant::now(),
-            peers,
+            code: info.code.clone(),
+            host_id: info.host_id.clone(),
+            host_token: Some(info.host_token.clone()),
+            peers: HashMap::new(),
         }
     }
 
-    fn peer_list(&self) -> Vec<PeerInfo> {
-        self.peers.values().map(|p| p.info.clone()).collect()
-    }
-
-    fn senders(&self) -> Vec<mpsc::UnboundedSender<OutboundMsg>> {
-        self.peers.values().map(|p| p.sender.clone()).collect()
-    }
-
-    fn host_sender(&self) -> Option<mpsc::UnboundedSender<OutboundMsg>> {
-        self.peers.get(&self.host_id).map(|p| p.sender.clone())
-    }
-
-    fn update_activity(&mut self) {
-        self.last_activity = Instant::now();
-    }
-}
-
-impl RoomManager {
-    pub fn register_seed(&mut self, seed: RoomSeed) {
-        self.seeds.push_back(seed);
-    }
-
-    fn next_seed(&mut self) -> Result<RoomSeed, ServerError> {
-        self.seeds.pop_front().ok_or(ServerError::MissingSeed)
-    }
-
-    fn register_host(
+    fn register(
         &mut self,
-        name: String,
-        sender: mpsc::UnboundedSender<OutboundMsg>,
-    ) -> Result<(String, RoomInfo), ServerError> {
-        let seed = self.next_seed()?;
-        let host_info = PeerInfo {
-            id: seed.host_id.clone(),
-            name,
-            role: Role::Dm,
-            connected: true,
-        };
-        let host_id = host_info.id.clone();
-        let room = Room::new(seed.clone(), host_info.clone(), sender);
-        let code = room.code.clone();
-        self.rooms.insert(code.clone(), room);
-        Ok((
-            code.clone(),
-            RoomInfo {
+        hello: (String, Role),
+        request: Inbound,
+        sender: mpsc::Sender<Message>,
+    ) -> Result<String, Message> {
+        let (name, role) = hello;
+        let name = name.trim();
+        let deny = |reason: &str| message(json!({"t":"JOIN_DENY", "reason":reason}));
+        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            return Err(deny("Invalid display name"));
+        }
+        let id = match request {
+            Inbound::CreateSession { host_token }
+                if role == Role::Dm && self.host_token.as_ref() == Some(&host_token) =>
+            {
+                self.host_token = None;
+                self.host_id.clone()
+            }
+            Inbound::JoinSession {
                 code,
-                host_id,
-                peers: vec![host_info],
-            },
-        ))
-    }
-
-    fn join_room(
-        &mut self,
-        code: &str,
-        name: String,
-        sender: mpsc::UnboundedSender<OutboundMsg>,
-    ) -> Result<JoinResult, ServerError> {
-        let room = self.rooms.get_mut(code).ok_or(ServerError::RoomNotFound)?;
-
-        // Remove any existing peers with the same name (cleanup from reconnections)
-        room.peers.retain(|_, peer| peer.info.name != name);
-
-        let peer_id = Uuid::new_v4().to_string();
-        let info = PeerInfo {
-            id: peer_id.clone(),
-            name,
-            role: Role::Player,
-            connected: false,
+                name: requested,
+            } if role == Role::Player
+                && requested.trim() == name
+                && code == self.code
+                && self.peers.contains_key(&self.host_id) =>
+            {
+                if self.peers.len() >= MAX_PEERS {
+                    return Err(deny("Room full"));
+                }
+                if self.peers.values().any(|peer| peer.name == name) {
+                    return Err(deny("Display name already in use"));
+                }
+                Uuid::new_v4().to_string()
+            }
+            _ => return Err(deny("Session unavailable")),
         };
-        room.update_activity();
-        room.peers.insert(
-            peer_id.clone(),
-            PeerEntry {
-                info: info.clone(),
-                sender: sender.clone(),
+
+        self.peers.insert(
+            id.clone(),
+            Peer {
+                id: id.clone(),
+                name: name.into(),
+                role,
+                connected: role == Role::Dm,
+                sender,
             },
         );
-        let peers_snapshot = room.peer_list();
-        let broadcast = room.senders();
-        Ok(JoinResult {
-            peer_id,
-            you_are: info,
-            peers: peers_snapshot,
-            broadcast,
-        })
-    }
-
-    fn route_to(&self, code: &str, peer_id: &str) -> Option<mpsc::UnboundedSender<OutboundMsg>> {
-        self.rooms
-            .get(code)
-            .and_then(|room| room.peers.get(peer_id).map(|p| p.sender.clone()))
-    }
-
-    fn host_route(&self, code: &str) -> Option<mpsc::UnboundedSender<OutboundMsg>> {
-        self.rooms.get(code).and_then(|room| room.host_sender())
-    }
-
-
-    pub fn remove_peer(&mut self, code: &str, peer_id: &str) -> Option<RemovalOutcome> {
-        let room = self.rooms.get_mut(code)?;
-        let host_left = room.host_id == peer_id;
-        if room.peers.remove(peer_id).is_none() {
-            return None;
-        }
-        if host_left {
-            let senders = room.senders();
-            let _ = room;
-            self.rooms.remove(code);
-            Some(RemovalOutcome::RoomClosed { senders })
+        let peers = self.peers.values().collect::<Vec<_>>();
+        let reply = if role == Role::Dm {
+            json!({"t":"SESSION_CREATED", "code":self.code, "hostId":id})
         } else {
-            let room = self.rooms.get_mut(code)?;
-            room.update_activity();
-            let peers = room.peer_list();
-            let senders = room.senders();
-            Some(RemovalOutcome::PeerLeft { peers, senders })
+            json!({"t":"JOIN_OK", "peers":peers, "youAre":self.peers[&id]})
+        };
+        let _ = self.peers[&id].sender.try_send(message(reply));
+        self.presence();
+        Ok(id)
+    }
+
+    fn broadcast(&self, msg: Message, except: Option<&str>) {
+        for peer in self
+            .peers
+            .values()
+            .filter(|p| Some(p.id.as_str()) != except)
+        {
+            let _ = peer.sender.try_send(msg.clone());
         }
     }
 
-    fn cleanup_expired(&mut self) -> Vec<RemovalOutcome> {
-        let mut expired = Vec::new();
-        let mut to_remove = Vec::new();
+    fn presence(&self) {
+        let peers = self.peers.values().collect::<Vec<_>>();
+        self.broadcast(message(json!({"t":"PRESENCE","peers":peers})), None);
+    }
 
-        for (code, room) in &self.rooms {
-            if room.last_activity.elapsed() > ROOM_TTL {
-                to_remove.push(code.clone());
-                let senders = room.senders();
-                expired.push(RemovalOutcome::Expired { senders });
+    fn route(&self, id: &str, msg: Inbound) {
+        let Some(peer) = self.peers.get(id) else {
+            return;
+        };
+        let host = peer.role == Role::Dm;
+        let direct = |target: &str, value: Value| {
+            if let Some(other) = self
+                .peers
+                .get(target)
+                .filter(|other| other.role != peer.role)
+            {
+                let _ = other.sender.try_send(message(value));
+            }
+        };
+        // Sender identity is bound to the socket, never to fields in the payload.
+        match msg {
+            Inbound::Action {
+                id: action_id,
+                action,
+            } if !host => direct(
+                &self.host_id,
+                json!({"t":"ACTION", "actor":id, "id":action_id, "action":action}),
+            ),
+            Inbound::StateSnapshot { snapshot } if host => self.broadcast(
+                message(json!({"t":"STATE_SNAPSHOT", "snapshot":snapshot})),
+                Some(id),
+            ),
+            Inbound::StatePatch { base, patch } if host => self.broadcast(
+                message(json!({"t":"STATE_PATCH", "base":base, "patch":patch})),
+                Some(id),
+            ),
+            Inbound::RtcOffer { to, sdp } if host => {
+                direct(&to, json!({"t":"RTC_OFFER", "from":id, "to":to, "sdp":sdp}))
+            }
+            Inbound::RtcAnswer { to, sdp } if !host => direct(
+                &to,
+                json!({"t":"RTC_ANSWER", "from":id, "to":to, "sdp":sdp}),
+            ),
+            Inbound::RtcIce { to, candidate } => direct(
+                &to,
+                json!({"t":"RTC_ICE", "from":id, "to":to, "candidate":candidate}),
+            ),
+            Inbound::Ping => {
+                let _ = peer.sender.try_send(message(json!({"t":"PONG"})));
+            }
+            Inbound::Pong => {}
+            _ => {
+                let _ = peer
+                    .sender
+                    .try_send(error("FORBIDDEN", "Invalid session operation"));
             }
         }
-
-        for code in to_remove {
-            self.rooms.remove(&code);
-        }
-
-        expired
     }
 
-
-    pub fn broadcast_host_leaving(&self, code: &str) {
-        if let Some(room) = self.rooms.get(code) {
-            let senders = room.senders();
-            let message = OutboundMsg::Error {
-                code: "HOST_LEFT".to_string(),
-                message: "The host has left the session".to_string(),
-            };
-            for sender in senders {
-                let _ = sender.send(message.clone());
-            }
+    fn leave(&mut self, id: &str) {
+        if self.peers.remove(id).is_none() {
+            return;
         }
+        if id == self.host_id {
+            self.close();
+        } else {
+            self.presence();
+        }
+    }
+
+    fn close(&mut self) {
+        self.host_token = None;
+        self.broadcast(error("HOST_LEFT", "Host closed the session"), None);
+        self.peers.clear();
     }
 }
 
-#[derive(Clone)]
-pub struct RoomInfo {
-    pub code: String,
-    pub host_id: String,
-    pub peers: Vec<PeerInfo>,
+type SharedRoom = Arc<Mutex<Room>>;
+
+pub struct ServerHandle {
+    room: SharedRoom,
+    task: JoinHandle<()>,
 }
 
-#[derive(Clone)]
-struct JoinResult {
-    peer_id: String,
-    you_are: PeerInfo,
-    peers: Vec<PeerInfo>,
-    broadcast: Vec<mpsc::UnboundedSender<OutboundMsg>>,
-}
-
-#[derive(Clone)]
-pub enum RemovalOutcome {
-    PeerLeft {
-        peers: Vec<PeerInfo>,
-        senders: Vec<mpsc::UnboundedSender<OutboundMsg>>,
-    },
-    RoomClosed {
-        senders: Vec<mpsc::UnboundedSender<OutboundMsg>>,
-    },
-    Expired {
-        senders: Vec<mpsc::UnboundedSender<OutboundMsg>>,
-    },
-}
-
-#[derive(Clone)]
-pub struct AppState {
-    pub manager: Arc<RwLock<RoomManager>>,
-}
-
-
-#[axum::debug_handler]
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(state.manager.clone(), socket))
-}
-
-struct PeerContext {
-    id: Option<String>,
-    role: Option<Role>,
-    name: Option<String>,
-    room_code: Option<String>,
-}
-
-impl Default for PeerContext {
-    fn default() -> Self {
-        Self {
-            id: None,
-            role: None,
-            name: None,
-            room_code: None,
+impl ServerHandle {
+    pub async fn kick(&self, id: &str) -> bool {
+        let mut room = self.room.lock().await;
+        if id == room.host_id {
+            return false;
         }
+        let Some(player) = room.peers.remove(id) else {
+            return false;
+        };
+        let _ = player.sender.try_send(error("KICKED", "Removed by host"));
+        room.presence();
+        true
+    }
+
+    pub async fn shutdown(&self) {
+        self.task.abort();
+        self.room.lock().await.close();
     }
 }
 
-async fn handle_socket(state: Arc<RwLock<RoomManager>>, socket: WebSocket) {
-    let (sender, mut receiver) = socket.split();
-    let (tx, rx) = mpsc::unbounded_channel::<OutboundMsg>();
-    let mut rx_stream = UnboundedReceiverStream::new(rx);
-    let send_task = tokio::spawn(async move {
-        let mut sender = sender;
-        while let Some(msg) = rx_stream.next().await {
-            let message = msg.to_message();
-            if sender.send(message).await.is_err() {
-                break;
-            }
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub fn start_server(listener: TcpListener, info: &HostInfo) -> ServerHandle {
+    let room = Arc::new(Mutex::new(Room::new(info)));
+    let app = Router::new()
+        .route("/signal", get(upgrade))
+        .with_state(room.clone());
+    let task = tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, app).await {
+            eprintln!("Signaling listener stopped: {err}");
         }
     });
-
-    let mut ctx = PeerContext::default();
-
-    while let Some(Ok(message)) = receiver.next().await {
-        match message {
-            Message::Text(text) => match serde_json::from_str::<InboundMsg>(&text) {
-                Ok(InboundMsg::Hello { name, role }) => {
-                    ctx.name = Some(name);
-                    ctx.role = Some(role);
-                }
-                Ok(InboundMsg::CreateSession) => {
-                    if ctx.role.as_ref().map_or(false, |r| r.is_dm()) {
-                        match register_host(&state, &mut ctx, tx.clone()).await {
-                            Ok(info) => {
-                                let _ = tx.send(OutboundMsg::SessionCreated {
-                                    code: info.code.clone(),
-                                    host_id: info.host_id.clone(),
-                                });
-                                broadcast_presence(info.peers, vec![tx.clone()]);
-                            }
-                            Err(err) => {
-                                let _ = tx.send(OutboundMsg::Error {
-                                    code: "CREATE_FAILED".into(),
-                                    message: err.to_string(),
-                                });
-                            }
-                        }
-                    }
-                }
-                Ok(InboundMsg::JoinSession { code, name }) => {
-                    match join_room(&state, &mut ctx, code.clone(), name, tx.clone()).await {
-                        Ok(result) => {
-                            let _ = tx.send(OutboundMsg::JoinOk {
-                                peers: result.peers.clone(),
-                                you_are: result.you_are.clone(),
-                            });
-                            broadcast_presence(result.peers, result.broadcast);
-                        }
-                        Err(err) => {
-                            let _ = tx.send(OutboundMsg::JoinDeny {
-                                reason: err.to_string(),
-                            });
-                        }
-                    }
-                }
-                Ok(InboundMsg::Action { id, actor, action }) => {
-                    forward_to_host(&state, &ctx, OutboundMsg::Action { id, actor, action }).await;
-                }
-                Ok(InboundMsg::StateSnapshot { snapshot }) => {
-                    forward_to_room(&state, &ctx, OutboundMsg::StateSnapshot { snapshot }).await;
-                }
-                Ok(InboundMsg::StatePatch { base, patch }) => {
-                    forward_to_room(&state, &ctx, OutboundMsg::StatePatch { base, patch }).await;
-                }
-                Ok(InboundMsg::RtcOffer { from, to, sdp }) => {
-                    let target = to.clone();
-                    forward_to_peer(&state, &ctx, &target, OutboundMsg::RtcOffer { from, to, sdp }).await;
-                }
-                Ok(InboundMsg::RtcAnswer { from, to, sdp }) => {
-                    let target = to.clone();
-                    forward_to_peer(&state, &ctx, &target, OutboundMsg::RtcAnswer { from, to, sdp }).await;
-                }
-                Ok(InboundMsg::RtcIce { from, to, candidate }) => {
-                    let target = to.clone();
-                    forward_to_peer(&state, &ctx, &target, OutboundMsg::RtcIce { from, to, candidate }).await;
-                }
-                Ok(InboundMsg::Ping) => {
-                    let _ = tx.send(OutboundMsg::Pong);
-                }
-                Ok(InboundMsg::Pong) => {}
-                Err(err) => {
-                    let _ = tx.send(OutboundMsg::Error {
-                        code: "BAD_MESSAGE".into(),
-                        message: err.to_string(),
-                    });
-                }
-            },
-            Message::Ping(_payload) => {
-                let _ = tx.send(OutboundMsg::Pong);
-            }
-            Message::Pong(_) => {}
-            Message::Close(_) => break,
-            _ => {}
-        }
-    }
-
-    cleanup_peer(&state, ctx).await;
-    send_task.abort();
+    ServerHandle { room, task }
 }
 
-async fn register_host(
-    state: &Arc<RwLock<RoomManager>>,
-    ctx: &mut PeerContext,
-    sender: mpsc::UnboundedSender<OutboundMsg>,
-) -> Result<RoomInfo, ServerError> {
-    let name = ctx.name.clone().unwrap_or_else(|| "Host".into());
-    let (code, info) = {
-        let mut manager = state.write().await;
-        manager.register_host(name.clone(), sender)?
+async fn upgrade(ws: WebSocketUpgrade, State(room): State<SharedRoom>) -> impl IntoResponse {
+    ws.max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| handle_socket(room, socket))
+}
+
+async fn receive(socket: &mut WebSocket, limit: usize) -> Option<Inbound> {
+    loop {
+        match socket.recv().await?.ok()? {
+            Message::Text(text) if text.len() <= limit => return serde_json::from_str(&text).ok(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => return None,
+        }
+    }
+}
+
+async fn handle_socket(room: SharedRoom, mut socket: WebSocket) {
+    let handshake = async {
+        let Inbound::Hello { name, role } = receive(&mut socket, 1024).await? else {
+            return None;
+        };
+        Some(((name, role), receive(&mut socket, 1024).await?))
     };
-    ctx.room_code = Some(code.clone());
-    ctx.id = Some(info.peers[0].id.clone());
-    Ok(info)
-}
-
-async fn join_room(
-    state: &Arc<RwLock<RoomManager>>,
-    ctx: &mut PeerContext,
-    code: String,
-    name: String,
-    sender: mpsc::UnboundedSender<OutboundMsg>,
-) -> Result<JoinResult, ServerError> {
-    let result = {
-        let mut manager = state.write().await;
-        manager.join_room(&code, name, sender)?
+    let Ok(Some((hello, request))) = timeout(Duration::from_secs(15), handshake).await else {
+        return;
     };
-    ctx.room_code = Some(code);
-    ctx.id = Some(result.peer_id.clone());
-    ctx.role = Some(Role::Player);
-    Ok(result)
-}
-
-async fn forward_to_host(state: &Arc<RwLock<RoomManager>>, ctx: &PeerContext, msg: OutboundMsg) {
-    if let (Some(code), Some(_id)) = (&ctx.room_code, &ctx.id) {
-        let sender = {
-            let manager = state.read().await;
-            manager.host_route(code)
-        };
-        if let Some(sender) = sender {
-            let _ = sender.send(msg);
+    let limit = if hello.1 == Role::Dm {
+        MAX_MESSAGE
+    } else {
+        MAX_ACTION
+    };
+    let (sender, mut outgoing) = mpsc::channel(MAX_QUEUE);
+    let registration = room.lock().await.register(hello, request, sender);
+    let id = match registration {
+        Ok(id) => id,
+        Err(reason) => {
+            let _ = socket.send(reason).await;
+            let _ = socket.send(Message::Close(None)).await;
+            return;
         }
-    }
-}
-
-async fn forward_to_room(state: &Arc<RwLock<RoomManager>>, ctx: &PeerContext, msg: OutboundMsg) {
-    if let Some(code) = &ctx.room_code {
-        let targets = {
-            let manager = state.read().await;
-            manager
-                .rooms
-                .get(code)
-                .map(|room| {
-                    room
-                        .peers
-                        .values()
-                        .filter(|peer| Some(&peer.info.id) != ctx.id.as_ref())
-                        .map(|peer| peer.sender.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        for target in targets {
-            let _ = target.send(msg.clone());
-        }
-    }
-}
-
-async fn forward_to_peer(
-    state: &Arc<RwLock<RoomManager>>,
-    ctx: &PeerContext,
-    target_id: &str,
-    msg: OutboundMsg,
-) {
-    if let Some(code) = &ctx.room_code {
-        let sender = {
-            let manager = state.read().await;
-            manager.route_to(code, target_id)
-        };
-        if let Some(sender) = sender {
-            let _ = sender.send(msg);
-        }
-    }
-}
-
-fn broadcast_presence(peers: Vec<PeerInfo>, targets: Vec<mpsc::UnboundedSender<OutboundMsg>>) {
-    for target in targets {
-        let _ = target.send(OutboundMsg::Presence {
-            peers: peers.clone(),
-        });
-    }
-}
-
-async fn cleanup_peer(state: &Arc<RwLock<RoomManager>>, ctx: PeerContext) {
-    if let (Some(code), Some(peer_id)) = (ctx.room_code, ctx.id) {
-        let outcome = {
-            let mut manager = state.write().await;
-            manager.remove_peer(&code, &peer_id)
-        };
-        if let Some(outcome) = outcome {
-            match outcome {
-                RemovalOutcome::PeerLeft { peers, senders } => broadcast_presence(peers, senders),
-                RemovalOutcome::RoomClosed { senders } => {
-                    for sender in senders {
-                        let _ = sender.send(OutboundMsg::Error {
-                            code: "HOST_LEFT".into(),
-                            message: "Host closed the session".into(),
-                        });
-                    }
-                }
-                RemovalOutcome::Expired { senders } => {
-                    for sender in senders {
-                        let _ = sender.send(OutboundMsg::Error {
-                            code: "ROOM_EXPIRED".into(),
-                            message: "Session expired".into(),
-                        });
-                    }
-                }
+    };
+    loop {
+        tokio::select! {
+            queued = outgoing.recv() => {
+                let Some(msg) = queued else { break };
+                if !matches!(timeout(Duration::from_secs(10), socket.send(msg)).await, Ok(Ok(()))) { break; }
+            }
+            received = timeout(Duration::from_secs(2 * 60 * 60), receive(&mut socket, limit)) => {
+                let Ok(Some(msg)) = received else { break };
+                room.lock().await.route(&id, msg);
             }
         }
     }
-}
-
-pub fn generate_code(len: usize) -> String {
-    const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let mut rng = rand::thread_rng();
-    let mut bytes = vec![0u8; len];
-    rng.fill_bytes(&mut bytes);
-    bytes
-        .into_iter()
-        .map(|byte| {
-            let idx = (byte as usize) % ALPHABET.len();
-            ALPHABET[idx] as char
-        })
-        .collect()
-}
-
-pub fn create_router_with_state(state: AppState) -> Router {
-    // Start the cleanup task for expired rooms
-    spawn_cleanup_task(state.manager.clone());
-
-    Router::new()
-        .route("/signal", get(ws_handler))
-        .with_state(state)
-}
-
-fn spawn_cleanup_task(state: Arc<RwLock<RoomManager>>) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        loop {
-            interval.tick().await;
-            let expired = {
-                let mut manager = state.write().await;
-                manager.cleanup_expired()
-            };
-            for outcome in expired {
-                match outcome {
-                    RemovalOutcome::Expired { senders } => {
-                        senders.into_iter().for_each(|sender| {
-                            let _ = sender.send(OutboundMsg::Error {
-                                code: "ROOM_EXPIRED".into(),
-                                message: "Session expired".into(),
-                            });
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-    });
+    room.lock().await.leave(&id);
+    let _ = socket.send(Message::Close(None)).await;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dummy_sender() -> mpsc::UnboundedSender<OutboundMsg> {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            while rx.recv().await.is_some() {}
-        });
-        tx
-    }
-
-    #[tokio::test]
-    async fn room_lifecycle() {
-        let mut manager = RoomManager::default();
-        let code = "ABC123".to_string();
-        manager.register_seed(RoomSeed {
-            code: code.clone(),
-            host_id: "host-1".into(),
-        });
-
-        let host_sender = dummy_sender();
-        let (_code, room_info) = manager.register_host("Host".into(), host_sender.clone()).unwrap();
-        assert_eq!(room_info.peers.len(), 1);
-
-        let join_sender = dummy_sender();
-        let join = manager
-            .join_room(&code, "Player".into(), join_sender.clone())
-            .unwrap();
-        assert_eq!(join.peers.len(), 2);
-        assert_eq!(manager.rooms.get(&code).unwrap().peers.len(), 2);
-
-        let outcome = manager.remove_peer(&code, &join.peer_id).unwrap();
-        match outcome {
-            RemovalOutcome::PeerLeft { peers, .. } => assert_eq!(peers.len(), 1),
-            _ => panic!("expected peer left"),
-        }
-
-        let outcome = manager.remove_peer(&code, "host-1").unwrap();
-        matches!(outcome, RemovalOutcome::RoomClosed { .. });
-        assert!(manager.rooms.is_empty());
-    }
-
-    #[tokio::test]
-    async fn ttl_cleanup() {
-        let mut manager = RoomManager::default();
-        manager.register_seed(RoomSeed {
-            code: "CODE01".into(),
-            host_id: "host-1".into(),
-        });
-        let sender = dummy_sender();
-        let _ = manager.register_host("Host".into(), sender).unwrap();
-        if let Some(room) = manager.rooms.get_mut("CODE01") {
-            room.last_activity -= ROOM_TTL + Duration::from_secs(1);
-        }
-        let expired = manager.cleanup_expired();
-        assert_eq!(expired.len(), 1);
-        assert!(manager.rooms.is_empty());
-    }
-}
+mod tests;

@@ -12,6 +12,7 @@ import { flicker, glitch } from './common/Animations'
 declare global {
     interface Window {
         __TAURI__: {
+            core?: { invoke?: (...args: unknown[]) => unknown }
             window: {
                 getCurrentWindow: () => {
                     minimize: () => Promise<void>

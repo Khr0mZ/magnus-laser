@@ -1,3 +1,4 @@
+import DOMPurify from 'dompurify'
 import { Box, SxProps, Theme, useTheme } from '@mui/material'
 import { EditorContent, useEditor } from '@tiptap/react'
 import { StarterKit } from '@tiptap/starter-kit'
@@ -59,7 +60,11 @@ const TiptapEditor = ({ label, value, onChange, sx }: TiptapEditorProps) => {
         let newHtml = ''
         try {
             // Assume 'value' is Markdown and parse it
-            newHtml = marked.parse(value || '') as string
+            newHtml = DOMPurify.sanitize(marked.parse(value || '', { async: false }), {
+                USE_PROFILES: { html: true },
+                FORBID_TAGS: ['style', 'form', 'img', 'video', 'audio'],
+                FORBID_ATTR: ['style'],
+            })
         } catch (error) {
             console.warn('Error parsing initial Markdown:', error)
             newHtml = '<p>Error loading content</p>'

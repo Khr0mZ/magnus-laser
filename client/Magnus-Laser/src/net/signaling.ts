@@ -35,28 +35,10 @@ export class SignalingClient {
     private reconnectTimer: number | null = null
     private shouldReconnect = true
     private lastConnectOptions?: SignalingOptions
+    private lastJoin?: Extract<WireMsg, { t: 'JOIN_SESSION' }>
 
     constructor(url: string) {
         this.url = url
-
-        // Handle browser tab visibility changes to maintain connection stability
-        if (typeof document !== 'undefined') {
-            document.addEventListener('visibilitychange', () => {
-                if (document.hidden) {
-                    // Tab lost focus - browsers may suspend localhost connections
-                } else {
-                    // Tab regained focus - check connection
-                    if (
-                        this.ws &&
-                        this.ws.readyState !== globalThis.WebSocket.OPEN &&
-                        this.shouldReconnect &&
-                        this.lastConnectOptions
-                    ) {
-                        this.scheduleReconnect()
-                    }
-                }
-            })
-        }
     }
 
     async connect(opts: SignalingOptions) {
@@ -94,8 +76,9 @@ export class SignalingClient {
             this.resolveOpen?.()
             this.resolveOpen = undefined
             this.rejectOpen = undefined
-            this.flushQueue()
             this.send({ t: 'HELLO', role: opts.role, name: opts.name })
+            if (this.lastJoin) this.send(this.lastJoin)
+            this.flushQueue()
         })
 
         this.ws.addEventListener('message', (ev) => {
@@ -112,11 +95,12 @@ export class SignalingClient {
         })
 
         this.ws.addEventListener('close', (ev) => {
+            this.rejectOpen?.(new Error('Signaling socket closed before opening'))
             this.stopHeartbeat()
             this.cleanupSocket()
 
             // Attempt reconnection if enabled and not a normal closure
-            if (this.shouldReconnect && ev.code !== 1000 && this.lastConnectOptions) {
+            if (this.shouldReconnect && ev.code !== 1000 && this.lastJoin) {
                 this.scheduleReconnect()
             } else {
                 this.closeListeners.forEach((cb) => cb(ev))
@@ -134,15 +118,17 @@ export class SignalingClient {
     }
 
     private scheduleReconnect() {
+        if (this.reconnectTimer !== null || !this.shouldReconnect) return
         if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
             this.closeListeners.forEach((cb) => cb(new Event('close')))
             return
         }
 
         this.reconnectAttempts++
-        const delay = RECONNECT_DELAY * this.reconnectAttempts // Exponential backoff
+        const delay = RECONNECT_DELAY * 2 ** (this.reconnectAttempts - 1)
 
         this.reconnectTimer = window.setTimeout(async () => {
+            this.reconnectTimer = null
             if (this.shouldReconnect && this.lastConnectOptions) {
                 try {
                     await this.performConnect(this.lastConnectOptions)
@@ -163,8 +149,9 @@ export class SignalingClient {
     }
 
     send(msg: WireMsg, options: SendOptions = {}) {
+        if (msg.t === 'JOIN_SESSION') this.lastJoin = msg
         if (!this.ws || this.ws.readyState !== globalThis.WebSocket.OPEN) {
-            if (options.suppressQueue) return
+            if (options.suppressQueue || !this.shouldReconnect || this.queue.length >= 32) return
             this.queue.push(msg)
             return
         }
@@ -183,6 +170,9 @@ export class SignalingClient {
 
     close() {
         this.shouldReconnect = false
+        this.rejectOpen?.(new Error('Signaling canceled'))
+        this.lastJoin = undefined
+        this.queue.length = 0
 
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer)

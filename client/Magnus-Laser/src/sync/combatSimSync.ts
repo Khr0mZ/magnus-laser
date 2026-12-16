@@ -259,8 +259,6 @@ async function applyCombatSimSnapshot(snap: GameSnapshot) {
         }
 
         if (requested.length > 0) {
-            // NOTE: Signaling server doesn't broadcast ACTION messages to all session members
-            // This needs to be fixed on the server side, or we need to use WebRTC for all actions
             state.sendAction({ kind: 'ASSET_REQUEST', assets: requested })
         }
     } catch (err) {
@@ -271,7 +269,6 @@ async function applyCombatSimSnapshot(snap: GameSnapshot) {
 export function initCombatSimSync() {
     if (started) return
     started = true
-    const runtimeDisposers: Array<() => void> = []
 
     // When snapshot changes, players mirror combat sim data into session tables
     const unsubSnapshot = useSession.subscribe((state, prev) => {
@@ -286,117 +283,34 @@ export function initCombatSimSync() {
         )
     })
 
-    // On DM: when peers list grows (new player), broadcast a full snapshot
-    const seen = new Set<string>(useSession.getState().peers.map((p) => p.id))
     const unsubPeers = useSession.subscribe((state, prev) => {
-        if (state.role !== 'dm') {
-            return
+        if (state.role !== 'dm' || state.peers === prev.peers) return
+        const seen = new Set(prev.peers.map((peer) => peer.id))
+        if (state.peers.some((peer) => peer.role === 'player' && !seen.has(peer.id))) {
+            scheduleSendFullSnapshot()
         }
-        if (state.peers === prev.peers) {
-            return
-        }
-        const peers = state.peers
-        const newPeers = peers.filter((p) => !seen.has(p.id) && p.role === 'player')
-        if (newPeers.length === 0) return
-        newPeers.forEach((p) => {
-            seen.add(p.id)
-        })
-        buildCombatSimSnapshot()
-            .then((full) => {
-                state.sendSnapshot(full)
-            })
-            .catch((err) => console.warn('[CombatSimSync] sendSnapshot to new players failed', err))
     })
 
-    // If DM, watch key tables and schedule full snapshot broadcasts on changes (Phase 1)
-    if (useSession.getState().role === 'dm') {
-        const checkIfShouldSync = () => {
-            const state = useSession.getState()
-            return state.role === 'dm' && state.connected && state.session
-        }
-
-        const onCreate = () => {
-            if (!checkIfShouldSync()) return
-            scheduleSendFullSnapshot()
-        }
-        const onUpdate = () => {
-            if (!checkIfShouldSync()) return
-            scheduleSendFullSnapshot()
-        }
-        const onDelete = () => {
-            if (!checkIfShouldSync()) return
-            scheduleSendFullSnapshot()
-        }
-
-        const createFn = () => onCreate()
-        const updateFn = () => onUpdate()
-        const deleteFn = () => onDelete()
-
-        db.tokens.hook('creating', createFn)
-        db.tokens.hook('updating', updateFn)
-        db.tokens.hook('deleting', deleteFn)
-        db.walls.hook('creating', createFn)
-        db.walls.hook('updating', updateFn)
-        db.walls.hook('deleting', deleteFn)
-        db.blasts.hook('creating', createFn)
-        db.blasts.hook('updating', updateFn)
-        db.blasts.hook('deleting', deleteFn)
-        db.boardMaps.hook('creating', createFn)
-        db.boardMaps.hook('updating', updateFn)
-        db.boardMaps.hook('deleting', deleteFn)
-        db.maps.hook('creating', createFn)
-        db.maps.hook('updating', updateFn)
-        db.maps.hook('deleting', deleteFn)
-        db.images.hook('creating', createFn)
-        db.images.hook('updating', updateFn)
-        db.images.hook('deleting', deleteFn)
-        db.initiative.hook('creating', createFn)
-        db.initiative.hook('updating', updateFn)
-        db.initiative.hook('deleting', deleteFn)
-        db.rollHistory.hook('creating', createFn)
-        db.rollHistory.hook('updating', updateFn)
-        db.rollHistory.hook('deleting', deleteFn)
-
-        runtimeDisposers.push(() => {
-            db.tokens.hook('creating').unsubscribe(createFn)
-            db.tokens.hook('updating').unsubscribe(updateFn)
-            db.tokens.hook('deleting').unsubscribe(deleteFn)
-            db.walls.hook('creating').unsubscribe(createFn)
-            db.walls.hook('updating').unsubscribe(updateFn)
-            db.walls.hook('deleting').unsubscribe(deleteFn)
-            db.blasts.hook('creating').unsubscribe(createFn)
-            db.blasts.hook('updating').unsubscribe(updateFn)
-            db.blasts.hook('deleting').unsubscribe(deleteFn)
-            db.boardMaps.hook('creating').unsubscribe(createFn)
-            db.boardMaps.hook('updating').unsubscribe(updateFn)
-            db.boardMaps.hook('deleting').unsubscribe(deleteFn)
-            db.maps.hook('creating').unsubscribe(createFn)
-            db.maps.hook('updating').unsubscribe(updateFn)
-            db.maps.hook('deleting').unsubscribe(deleteFn)
-            db.images.hook('creating').unsubscribe(createFn)
-            db.images.hook('updating').unsubscribe(updateFn)
-            db.images.hook('deleting').unsubscribe(deleteFn)
-            db.initiative.hook('creating').unsubscribe(createFn)
-            db.initiative.hook('updating').unsubscribe(updateFn)
-            db.initiative.hook('deleting').unsubscribe(deleteFn)
-            db.rollHistory.hook('creating').unsubscribe(createFn)
-            db.rollHistory.hook('updating').unsubscribe(updateFn)
-            db.rollHistory.hook('deleting').unsubscribe(deleteFn)
-        })
+    // The host role may be selected long after the application has mounted.
+    const onChange = () => {
+        const { role, connected, session } = useSession.getState()
+        if (role === 'dm' && connected && session) scheduleSendFullSnapshot()
     }
-
-    // Register disposer
-    // Consumers can re-import this module safely; we keep singletons above.
+    const tables = [db.tokens, db.walls, db.blasts, db.boardMaps, db.maps, db.images, db.initiative, db.rollHistory]
+    for (const table of tables) {
+        table.hook('creating', onChange)
+        table.hook('updating', onChange)
+        table.hook('deleting', onChange)
+    }
     return () => {
+        if (sendTimer) clearTimeout(sendTimer)
         unsubSnapshot()
         unsubPeers()
-        runtimeDisposers.forEach((d) => {
-            try {
-                d()
-            } catch {
-                /* noop */
-            }
-        })
+        for (const table of tables) {
+            table.hook('creating').unsubscribe(onChange)
+            table.hook('updating').unsubscribe(onChange)
+            table.hook('deleting').unsubscribe(onChange)
+        }
         started = false
     }
 }

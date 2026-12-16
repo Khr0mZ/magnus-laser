@@ -1,3 +1,5 @@
+// Pixi's CSP-compatible shader and uniform implementations avoid dynamic code generation.
+import 'pixi.js/unsafe-eval'
 import ColorPopper from '@/views/CombatSim/components/ColorPopper'
 import CombatSimHeader from '@/views/CombatSim/components/CombatSimHeader'
 import FloatingButtons from '@/views/CombatSim/components/FloatingButtons'

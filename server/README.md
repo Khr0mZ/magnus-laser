@@ -1,83 +1,30 @@
-# Magnus Laser Companion Server
+# Magnus Laser companion server
 
-This is the companion server for Magnus Laser that handles cloudflared tunneling and session management, allowing the web application to create sessions even when running in a browser.
+The browser client can host a session through this local API. The Tauri desktop app uses the same Rust library directly and needs no separate service.
 
-## Features
+## Run locally
 
-- WebSocket signaling server for real-time communication
-- Downloads cloudflared binary at build time for tunneling (no embedding)
-- REST API for session management
-- CORS support for web application integration
+Use Rust 1.91 or later. Run these commands from the repository root.
 
-## API Endpoints
-
-### Health Check
-
-- `GET /health` - Check if server is running
-
-### Host Management
-
-- `POST /api/host/start` - Start a new hosting session
-- `POST /api/host/stop` - Stop the current hosting session
-- `GET /api/host/status` - Get current hosting status
-- `POST /api/host/kick` - Kick a player from the session
-
-### WebSocket Signaling
-
-- `WS /signal` - WebSocket endpoint for signaling
-
-## Running the Server
-
-### Quick Start (Recommended)
-
-**Linux/macOS:**
-```bash
-./run.sh
+```sh
+cargo test --locked --manifest-path server/Cargo.toml
+cargo run --locked --manifest-path server/Cargo.toml
 ```
 
-**Windows:**
-```cmd
-run.bat
-```
+The management API listens on `127.0.0.1:8080`. The client expects this port. The optional `--host` and `--port` arguments are for local testing. Browser requests are allowed from HTTP localhost or 127.0.0.1 on Vite ports 5173 and 4173. Native processes on this computer can also manage a session. The management API must stay local.
 
-Or if using Git Bash on Windows:
-```bash
-./run.sh
-```
+The build downloads the platform-specific Cloudflare release pinned in `build.rs`, checks its SHA-256 digest and embeds it. For upgrades, change the version and corresponding release asset hashes together. No tunnel is opened by the tests.
 
-### Manual Commands
+## Session lifecycle
 
-```bash
-# Build and run in one step
-cargo run -- --port 8080
+| Local endpoint | Result |
+| --- | --- |
+| `GET /health` | Returns the service name and readiness |
+| `POST /api/host/start` | Stops any previous room and returns `code`, `hostId`, `hostToken`, `publicUrl` and `localWsUrl` |
+| `GET /api/host/status` | Returns current session details without the registration credential |
+| `POST /api/host/kick` | Removes the player identified by the JSON field `peerId` |
+| `POST /api/host/stop` | Ends the session and closes the tunnel |
 
-# Or build separately then run
-cargo build --release
-./target/release/magnus-laser-server --port 8080
+Update the companion and frontend together. The host connects to `localWsUrl`, sends `HELLO` and then `CREATE_SESSION` with its single-use `hostToken`. Only the separate signaling listener at `/signal` is exposed through Cloudflare. Players send `HELLO` followed by `JOIN_SESSION` with their name and the invite code.
 
-# Custom options
-./target/release/magnus-laser-server --host 0.0.0.0 --port 8080
-```
-
-**Windows:**
-```cmd
-cargo run -- --port 8080
-target\release\magnus-laser-server.exe --port 8080
-```
-
-## Cross-Platform Support
-
-The server is designed to work on Windows, Linux, and macOS:
-
-- **Cloudflared binary**: Automatically downloaded for your platform during build
-- **Path resolution**: Works regardless of the directory you run the server from
-- **Port configuration**: Configurable via command-line arguments (default: 3030)
-- **Build system**: Uses Rust's cross-platform build tools (no external dependencies like curl required)
-
-## Architecture
-
-The server provides the same functionality as the Tauri backend but as a standalone HTTP/WebSocket server that can be accessed from web browsers. When the companion server is running, the Magnus Laser web application will automatically detect it and use it for session creation instead of requiring the desktop app.
-
-## Security
-
-The server runs on localhost by default and includes CORS headers to allow the web application to communicate with it. For production use, consider additional security measures.
+Only share the invitation with trusted players. Anyone with the invitation can join using an available name and receive the shared board data. Kicking a connection does not ban future connections. To revoke the invitation, end the session and start a new one.

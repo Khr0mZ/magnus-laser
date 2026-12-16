@@ -1,108 +1,89 @@
 use axum::{
-    extract::State,
-    response::IntoResponse,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{
+        header::{CONTENT_TYPE, HOST, ORIGIN},
+        HeaderValue, Method, StatusCode,
+    },
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use serde::{Deserialize, Serialize};
+use magnus_laser_server::HostState;
+use serde::Deserialize;
+use serde_json::json;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
 
-use crate::host::HostState;
-use crate::server::RoomManager;
-use crate::tunnel::TunnelProvider;
+const ORIGINS: [&str; 4] = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+];
 
-#[derive(Clone)]
-pub struct AppState {
-    pub host_state: Arc<HostState>,
-    pub room_manager: Arc<RwLock<RoomManager>>,
+// CORS alone would still allow a browser to send simple state-changing requests.
+async fn local_only(State(port): State<u16>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let host = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let local = ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|name| host == format!("{name}:{port}"));
+    if !local
+        || headers
+            .get(ORIGIN)
+            .is_some_and(|origin| !ORIGINS.iter().any(|allowed| origin == allowed))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
 }
 
-pub fn create_router_with_state(state: AppState) -> Router {
+pub fn router(port: u16, state: Arc<HostState>) -> Router {
     Router::new()
-        .route("/api/host/start", post(start_host))
-        .route("/api/host/stop", post(stop_host))
-        .route("/api/host/status", get(host_status))
-        .route("/api/host/kick", post(kick_player))
-        .route("/health", get(health_check))
-        .layer(CorsLayer::permissive()) // Allow all origins for development
+        .route(
+            "/health",
+            get(|| async { Json(json!({"status":"ok","service":"magnus-laser"})) }),
+        )
+        .route("/api/host/start", post(start))
+        .route("/api/host/stop", post(stop))
+        .route("/api/host/status", get(status))
+        .route("/api/host/kick", post(kick))
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(ORIGINS.map(HeaderValue::from_static))
+                .allow_methods([Method::GET, Method::POST])
+                .allow_headers([CONTENT_TYPE]),
+        )
+        .layer(middleware::from_fn_with_state(port, local_only))
         .with_state(state)
 }
 
-async fn health_check() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "ok" }))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StartHostRequest {
-    #[serde(default)]
-    provider: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StartHostResponse {
-    code: String,
-    host_id: String,
-    public_url: String,
-    local_ws_url: String,
-}
-
-async fn start_host(
-    State(state): State<AppState>,
-    Json(req): Json<StartHostRequest>,
-) -> impl IntoResponse {
-    println!("[ServerAPI] Received start_host request with provider: {:?}", req.provider);
-    // Always use cloudflared (bundled with the server)
-    match state.host_state.start(TunnelProvider::Cloudflared).await {
-        Ok(info) => {
-            println!("[ServerAPI] Host started successfully - Code: {}, URL: {}", info.code, info.public_url);
-
-            // Register the room seed in the room manager so WebSocket connections can find it
-            let mut room_manager = state.room_manager.write().await;
-            room_manager.register_seed(crate::server::RoomSeed {
-                code: info.code.clone(),
-                host_id: info.host_id.clone(),
-            });
-
-            let response = StartHostResponse {
-                code: info.code,
-                host_id: info.host_id,
-                public_url: info.public_url,
-                local_ws_url: info.local_ws_url,
-            };
-            (axum::http::StatusCode::OK, Json(response)).into_response()
-        }
+async fn start(State(host): State<Arc<HostState>>) -> Response {
+    match host.start().await {
+        Ok(info) => Json(info).into_response(),
         Err(err) => {
-            println!("[ServerAPI] Failed to start host: {:?}", err);
-            let error_msg = format!(
-                "Failed to start tunnel. The server includes cloudflared, but it may need executable permissions. Error: {}",
-                err
-            );
-            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": error_msg }))).into_response()
+            eprintln!("{err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"Could not start hosting"})),
+            )
+                .into_response()
         }
     }
 }
 
-async fn stop_host(State(state): State<AppState>) -> impl IntoResponse {
-    println!("[ServerAPI] Received stop_host request");
-    match state.host_state.stop(&state.room_manager).await {
-        Ok(()) => {
-            println!("[ServerAPI] Host stopped successfully");
-            (axum::http::StatusCode::OK, Json(serde_json::json!({ "status": "stopped" }))).into_response()
-        }
-        Err(err) => {
-            println!("[ServerAPI] Failed to stop host: {:?}", err);
-            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": err.to_string() }))).into_response()
-        }
-    }
+async fn stop(State(host): State<Arc<HostState>>) -> impl IntoResponse {
+    host.stop().await;
+    Json(json!({"status":"stopped"}))
 }
 
-async fn host_status(State(state): State<AppState>) -> impl IntoResponse {
-    let status = state.host_state.status().await;
-    (axum::http::StatusCode::OK, Json(status)).into_response()
+async fn status(State(host): State<Arc<HostState>>) -> impl IntoResponse {
+    Json(host.status().await)
 }
 
 #[derive(Deserialize)]
@@ -111,20 +92,48 @@ struct KickPlayerRequest {
     peer_id: String,
 }
 
-async fn kick_player(
-    State(state): State<AppState>,
-    Json(req): Json<KickPlayerRequest>,
-) -> impl IntoResponse {
-    // Get the current session code from the host state
-    let host_status = state.host_state.status().await;
-    if let Some(code) = host_status.code {
-        let mut manager = state.room_manager.write().await;
-        if manager.remove_peer(&code, &req.peer_id).is_some() {
-            (axum::http::StatusCode::OK, Json(serde_json::json!({ "status": "kicked" }))).into_response()
-        } else {
-            (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "Player not found" }))).into_response()
+async fn kick(State(host): State<Arc<HostState>>, Json(req): Json<KickPlayerRequest>) -> Response {
+    match host.kick_player(&req.peer_id).await {
+        Ok(()) => Json(json!({"status":"kicked"})).into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"Player not found"})),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn only_local_clients_can_manage_sessions() {
+        let app = router(8080, Arc::default());
+        for (host, origin, status) in [
+            ("localhost:8080", "http://localhost:5173", StatusCode::OK),
+            ("127.0.0.1:8080", "http://127.0.0.1:4173", StatusCode::OK),
+            (
+                "localhost:8080",
+                "https://example.com",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "example.com",
+                "http://localhost:5173",
+                StatusCode::FORBIDDEN,
+            ),
+            ("localhost:8080", "null", StatusCode::FORBIDDEN),
+        ] {
+            let req = Request::post("/api/host/stop")
+                .header(HOST, host)
+                .header(ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), status);
         }
-    } else {
-        (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "No active session" }))).into_response()
     }
 }

@@ -1067,7 +1067,7 @@
         "geminiApiKeyLabel": "Clave Gemini",
         "apiKeyLabel": "Clave API",
         "apiKeyPlaceholder": "Introduce tu clave API de Hugging Face",
-        "apiKeySecurityNote": "Tu clave API se guarda localmente en tu equipo y nunca se envia a nuestros servidores.",
+        "apiKeySecurityNote": "Tus claves se guardan en este equipo y se envían al proveedor correspondiente al usarlo. Las copias JSON no incluyen ni reemplazan tus claves.",
         "display": "Pantalla",
         "readerMode": "Modo Cyberpunk",
         "enableAnimations": "Efectos Visuales",

@@ -3,10 +3,6 @@ import { useEffect, useRef } from 'react'
 import * as THREE from 'three'
 import type { StatsActions, Token } from '../utils/types'
 
-function escapeHtml(text: string): string {
-    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-}
-
 const ACTION_COLORS: Record<StatsActions['type'], string> = {
     melee: '#ff0055',
     ranged: '#ffff00',
@@ -23,46 +19,42 @@ function formatDamageDice(damage?: { d4?: number | null; d6?: number | null; d8?
     return parts.join(' ')
 }
 
-function buildTooltipHTML(token: Token): string {
+function renderTooltip(tooltip: HTMLDivElement, token: Token) {
     const s = token.stats
-    if (!s) return ''
+    tooltip.replaceChildren()
+    const title = document.createElement('div')
+    title.style.cssText = 'font-size:14px;font-weight:bold;color:#7affff;letter-spacing:0.5px;margin-bottom:6px'
+    title.textContent = String(token.name).toUpperCase()
+    tooltip.append(title)
 
-    const isSeriouslyWounded =
-        (s.currentHealth ?? s.health) < Math.ceil(s.health / 2) && !s.ignoreSeriouslyWoundedPenalty
-
-    let html = `<div style="font-family:'Orbitron',monospace;font-size:12px;color:#00ffff;line-height:1.6">`
-    html += `<div style="font-size:14px;font-weight:bold;color:#7affff;letter-spacing:0.5px;margin-bottom:6px">${escapeHtml(token.name.toUpperCase())}</div>`
-
-    // Health + Movement row
-    html += `<div style="display:flex;gap:16px">`
-    html += `<span><b style="color:#fff">HP:</b> ${s.currentHealth}/${s.health}${isSeriouslyWounded ? ' \ud83e\xde78' : ''}</span>`
-    html += `<span><b style="color:#9900ff">MOV:</b> ${s.currentMovement}/${s.movement}</span>`
-    html += `</div>`
-
-    // SPH + SPB row
-    html += `<div style="display:flex;gap:16px">`
-    html += `<span><b style="color:#00ff8b">SPH:</b> ${s.armor.currentSph}/${s.armor.sph}</span>`
-    html += `<span><b style="color:#00ff8b">SPB:</b> ${s.armor.currentSpb}/${s.armor.spb}</span>`
-    html += `</div>`
-
-    // Luck (PC only)
-    if (s.isPC && s.luck !== undefined) {
-        html += `<div><b style="color:#ff00ff">LUCK:</b> ${s.currentLuck ?? 0}/${s.luck}</div>`
+    function row(...fields: [string, string, string | number][]) {
+        const line = document.createElement('div')
+        line.style.cssText = 'display:flex;gap:16px'
+        for (const [label, color, value] of fields) {
+            const field = document.createElement('span')
+            const heading = document.createElement('b')
+            heading.style.color = color
+            heading.textContent = `${label}:`
+            field.append(heading, ` ${value}`)
+            line.append(field)
+        }
+        tooltip.append(line)
     }
-
-    // Actions
-    for (const a of s.actions || []) {
-        const color = ACTION_COLORS[a.type] || '#00ffff'
-        const name = escapeHtml(a.name || a.type)
-        const dmg = formatDamageDice(a.damage)
-        html += `<div style="display:flex;gap:16px">`
-        html += `<span><b style="color:${color}">${name}:</b> ${a.value}</span>`
-        if (dmg) html += `<span><b style="color:${color}">Dmg:</b> ${dmg}</span>`
-        html += `</div>`
+    const hp = s.currentHealth ?? s.health
+    const wounded = hp < Math.ceil(s.health / 2) && !s.ignoreSeriouslyWoundedPenalty
+    row(['HP', '#fff', `${hp}/${s.health}${wounded ? ' \u{1FA78}' : ''}`],
+        ['MOV', '#9900ff', `${s.currentMovement}/${s.movement}`])
+    if (s.armor) row(['SPH', '#00ff8b', `${s.armor.currentSph}/${s.armor.sph}`],
+        ['SPB', '#00ff8b', `${s.armor.currentSpb}/${s.armor.spb}`])
+    if (s.isPC && s.luck !== undefined) row(['LUCK', '#ff00ff', `${s.currentLuck ?? 0}/${s.luck}`])
+    for (const action of Array.isArray(s.actions) ? s.actions : []) {
+        if (!action) continue
+        const color = ACTION_COLORS[action.type] || '#00ffff'
+        const field: [string, string, number] = [action.name || action.type, color, action.value]
+        const damage = formatDamageDice(action.damage)
+        if (damage) row(field, ['Dmg', color, damage])
+        else row(field)
     }
-
-    html += `</div>`
-    return html
 }
 
 export function useThreeTooltip(
@@ -87,6 +79,10 @@ export function useThreeTooltip(
         // Create tooltip div
         const tooltip = document.createElement('div')
         tooltip.style.cssText = `
+            font-family: 'Orbitron', monospace;
+            font-size: 12px;
+            color: #00ffff;
+            line-height: 1.6;
             position: absolute;
             pointer-events: none;
             background: rgba(0, 20, 40, 0.9);
@@ -165,7 +161,7 @@ export function useThreeTooltip(
                     showTimeoutRef.current = setTimeout(() => {
                         const token = tokens.find((t) => t.id === hitTokenId)
                         if (token && token.stats) {
-                            tooltip.innerHTML = buildTooltipHTML(token)
+                            renderTooltip(tooltip, token)
                             tooltip.style.display = 'block'
                         }
                     }, 300)

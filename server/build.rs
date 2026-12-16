@@ -1,112 +1,81 @@
-use std::fs;
-use std::io::Write;
-use std::path::Path;
-use flate2::read::GzDecoder;
-use tar::Archive;
+use sha2::{Digest, Sha256};
+use std::{env, fs, io::Read, path::PathBuf, time::Duration};
 
-fn main() {
-    // Download cloudflared binary
-    download_cloudflared();
+const VERSION: &str = "2026.12.0";
+
+// Digests of the release assets, including the archive on macOS.
+// https://github.com/cloudflare/cloudflared/releases/tag/2026.12.0
+fn asset(os: &str, arch: &str) -> (&'static str, &'static str) {
+    match (os, arch) {
+        ("windows", "x86_64") => (
+            "windows-amd64.exe",
+            "d0e5ea55d46d0d28e5b55029f5a960b08751594634eb75e43652aeeb0082bcba",
+        ),
+        ("linux", "x86_64") => (
+            "linux-amd64",
+            "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
+        ),
+        ("linux", "aarch64") => (
+            "linux-arm64",
+            "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373",
+        ),
+        ("macos", "x86_64") => (
+            "darwin-amd64.tgz",
+            "09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7",
+        ),
+        ("macos", "aarch64") => (
+            "darwin-arm64.tgz",
+            "898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60",
+        ),
+        _ => panic!("Unsupported cloudflared target: {os}/{arch}"),
+    }
 }
 
-fn download_cloudflared() {
-    let bin_dir = Path::new("bin");
-    fs::create_dir_all(&bin_dir).expect("Failed to create bin directory");
-
-    // Determine the current target platform
-    let (download_name, is_tgz) = if cfg!(target_os = "windows") {
-        ("cloudflared-windows-amd64.exe", false)
-    } else if cfg!(target_os = "macos") {
-        ("cloudflared-darwin-amd64.tgz", true)
-    } else if cfg!(target_os = "linux") {
-        ("cloudflared-linux-amd64", false)
-    } else {
-        panic!("Unsupported target platform");
-    };
-
-    let target_triple = if cfg!(target_os = "windows") {
-        "x86_64-pc-windows-msvc.exe"
-    } else if cfg!(target_os = "macos") {
-        "x86_64-apple-darwin"
-    } else if cfg!(target_os = "linux") {
-        "x86_64-unknown-linux-gnu"
-    } else {
-        panic!("Unsupported target platform");
-    };
-
-    let target_path = bin_dir.join(format!("cloudflared-{}", target_triple));
-
-    // Skip if already exists
-    if target_path.exists() {
-        println!("cargo:warning={} already exists, skipping download", target_path.display());
-        return;
-    }
-
-    let url = format!(
-        "https://github.com/cloudflare/cloudflared/releases/latest/download/{}",
-        download_name
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=build.rs");
+    let (name, digest) = asset(
+        &env::var("CARGO_CFG_TARGET_OS")?,
+        &env::var("CARGO_CFG_TARGET_ARCH")?,
     );
-
-    println!("cargo:warning=Downloading {} to {}", url, target_path.display());
-
-    // Download the file using reqwest (blocking)
-    let response = reqwest::blocking::get(&url)
-        .expect(&format!("Failed to download cloudflared from {}", url));
-    
-    if !response.status().is_success() {
-        panic!("Failed to download {}: HTTP {}", download_name, response.status());
-    }
-
-    // Download and process the file
-    if is_tgz {
-        // For macOS, download and extract the tar.gz
-        let temp_path = bin_dir.join("temp.tgz");
-        let mut file = fs::File::create(&temp_path)
-            .expect("Failed to create temp file");
-        let content = response.bytes().expect("Failed to read response body");
-        file.write_all(&content)
-            .expect("Failed to write downloaded file");
-
-        // Extract the tar.gz using flate2 and tar crates
-        let tar_gz = fs::File::open(&temp_path)
-            .expect("Failed to open downloaded tar.gz");
-        let tar = GzDecoder::new(tar_gz);
-        let mut archive = Archive::new(tar);
-        
-        let temp_dir = bin_dir.join("temp");
-        fs::create_dir_all(&temp_dir).expect("Failed to create temp directory");
-        
-        archive.unpack(&temp_dir)
-            .expect("Failed to extract tar.gz");
-
-        // Move the extracted binary
-        let extracted_path = temp_dir.join("cloudflared");
-        if !extracted_path.exists() {
-            panic!("Extracted binary not found at {}", extracted_path.display());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let cache = out.join(format!("cloudflared-{VERSION}-{name}"));
+    let bytes = match fs::read(&cache) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let url = format!("https://github.com/cloudflare/cloudflared/releases/download/{VERSION}/cloudflared-{name}");
+            let mut response = ureq::get(&url)
+                .config()
+                .timeout_global(Some(Duration::from_secs(180)))
+                .build()
+                .call()?;
+            response
+                .body_mut()
+                .with_config()
+                .limit(100_000_000)
+                .read_to_vec()?
         }
-        fs::rename(&extracted_path, &target_path)
-            .expect("Failed to move extracted binary");
-
-        // Clean up
-        fs::remove_file(&temp_path).ok();
-        fs::remove_dir_all(&temp_dir).ok();
-    } else {
-        // For Windows and Linux, download directly
-        let mut file = fs::File::create(&target_path)
-            .expect("Failed to create target file");
-        let content = response.bytes().expect("Failed to read response body");
-        file.write_all(&content)
-            .expect("Failed to write downloaded file");
+        Err(e) => return Err(e.into()),
+    };
+    if format!("{:x}", Sha256::digest(&bytes)) != digest {
+        return Err(format!("cloudflared checksum mismatch for {name}").into());
     }
-
-    // Make executable on Unix systems
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&target_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&target_path, perms).unwrap();
+    if !cache.exists() {
+        fs::write(cache, &bytes)?;
     }
-
-    println!("cargo:warning=Downloaded and prepared {}", target_path.display());
+    let binary = out.join("cloudflared");
+    if name.ends_with(".tgz") {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+        for entry in archive.entries()? {
+            let entry = entry?;
+            if entry.header().entry_type().is_file() && entry.path()?.ends_with("cloudflared") {
+                let mut executable = Vec::new();
+                entry.take(100_000_000).read_to_end(&mut executable)?;
+                fs::write(binary, executable)?;
+                return Ok(());
+            }
+        }
+        return Err("Missing cloudflared executable in release archive".into());
+    }
+    fs::write(binary, bytes)?;
+    Ok(())
 }

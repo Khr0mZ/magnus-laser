@@ -8,41 +8,13 @@ import { ModuleTypes } from './constants'
 import { IMAGE_MODEL_URL, TEXT_MODEL_URL, TextGenerationType } from './generators/constantsGenerators'
 import { loadGeminiApiKey, loadHuggingFaceApiKey, loadOpenAIApiKey } from './storage'
 
-// Function to get the Hugging Face API token (user-provided or from env)
-const getHuggingFaceToken = async (): Promise<string> => {
-    // Try to load from IndexedDB first
-    const userToken = await loadHuggingFaceApiKey()
-    if (userToken) {
-        return userToken
-    }
-    // Fall back to env variable
-    const envToken = import.meta.env.VITE_HUGGINGFACE_TOKEN || ''
-    return envToken
-}
-
-// Function to get the OpenAI API token from storage or env variable
-const getOpenAIToken = async (): Promise<string> => {
-    // Try to load from IndexedDB first
-    const userToken = await loadOpenAIApiKey()
-    if (userToken) {
-        return userToken
-    }
-    // Fall back to env variable
-    const envToken = import.meta.env.VITE_OPENAI_API_KEY || ''
-    return envToken
-}
-
-// Function to get the Gemini API token from storage or env variable
-const getGeminiToken = async (): Promise<string> => {
-    // Try to load from IndexedDB first
-    const userToken = await loadGeminiApiKey()
-    if (userToken) {
-        return userToken
-    }
-    // Fall back to env variable
-    const envToken = import.meta.env.VITE_GEMINI_API_KEY || ''
-    return envToken
-}
+// Production builds must never embed credentials from the build machine.
+const getHuggingFaceToken = async () =>
+    (await loadHuggingFaceApiKey()) || (import.meta.env.DEV ? import.meta.env.VITE_HUGGINGFACE_TOKEN : '') || ''
+const getOpenAIToken = async () =>
+    (await loadOpenAIApiKey()) || (import.meta.env.DEV ? import.meta.env.VITE_OPENAI_API_KEY : '') || ''
+const getGeminiToken = async () =>
+    (await loadGeminiApiKey()) || (import.meta.env.DEV ? import.meta.env.VITE_GEMINI_API_KEY : '') || ''
 
 /**
  * Helper function to build the detailed prompt string based on the item type.
@@ -789,10 +761,11 @@ export const generateGeminiImage = async (
     try {
         // Call the Imagen API directly using REST - this bypasses the SDK's type limitations
         const response = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key=${GEMINI_API_KEY}`,
+            `https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict`,
             {
                 method: 'POST',
                 headers: {
+                    'x-goog-api-key': GEMINI_API_KEY,
                     'Content-Type': 'application/json',
                 },
                 body: JSON.stringify({
