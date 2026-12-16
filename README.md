@@ -504,8 +504,8 @@ AI-powered generators that create content and save it directly to your database.
 1. Clone the repository
 
    ```bash
-   git clone https://github.com/Khr0mZ/cyber-manager.git
-   cd cyber-manager/client/Magnus-Laser
+   git clone https://github.com/Khr0mZ/magnus-laser.git
+   cd magnus-laser/client/Magnus-Laser
    ```
 
 2. Install dependencies
